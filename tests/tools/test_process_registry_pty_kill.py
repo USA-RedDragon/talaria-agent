@@ -59,7 +59,7 @@ def _spawn_with_escapee(registry, tmp_path, late_output=""):
     # The escapee's pid is read as the PPID of a grandchild, not as ``$$``: under
     # ``systemd-run --scope`` with environment expansion, ``$$`` reaches the shell as ``$``.
     session = registry.spawn_local(
-        f"setsid sh -c 'sh -c \"echo \\$PPID\" > {pidfile}; {late}exec sleep {_ESCAPEE_LIFETIME_S}' & sleep 120",
+        f"setsid sh -c 'sh -c \"echo \\$PPID\" > {pidfile}; {late}exec sleep {_ESCAPEE_LIFETIME_S}' & exec sleep 120",
         cwd=str(tmp_path), use_pty=True)
     try:
         assert _wait_for(lambda: pidfile.exists() and pidfile.read_text().strip(), 5)

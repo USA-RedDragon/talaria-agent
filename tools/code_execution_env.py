@@ -78,7 +78,10 @@ def _scrub_child_env(source_env, is_passthrough=None, is_windows=None, toolchain
     # Non-secret HERMES_* vars no allowlist admits are dropped on purpose; a script importing a
     # repo module that reads one would see it silently unset — log the drop, point at the opt-in.
     _dropped_hermes = []
+    session_key = "HERMES_SESSION_ID"
     for k, v in source_env.items():
+        if k == session_key:
+            continue
         if is_passthrough(k):
             resolved = resolve_passthrough_value(k, v)
             if resolved is not None:
@@ -94,7 +97,13 @@ def _scrub_child_env(source_env, is_passthrough=None, is_windows=None, toolchain
             _dropped_hermes.append(k)
     # Declared names only the bound profile scope holds (a routed profile's own .env / sources
     # never enter the process env) — the loop above sees only names ``source_env`` carries.
-    scrubbed.update((k, v) for k, v in scoped_passthrough_additions(scrubbed).items() if is_passthrough(k))
+    scrubbed.update((k, v) for k, v in scoped_passthrough_additions(scrubbed).items()
+                    if k != session_key and is_passthrough(k))
+    if is_passthrough(session_key):
+        from gateway.session_context import bound_session_env
+
+        if session_id := bound_session_env(session_key):
+            scrubbed[session_key] = session_id
     if _dropped_hermes:
         logger.debug(
             "execute_code: dropped %d non-allowlisted HERMES_* var(s) from the "

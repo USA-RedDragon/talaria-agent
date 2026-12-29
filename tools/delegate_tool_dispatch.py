@@ -86,7 +86,7 @@ def _announce_batch(parent_agent, n_tasks: int, live_deleg_id: Optional[str]) ->
 def _capture_origin() -> tuple[str, str, Any, Any, bool]:
     """``(wake_sid, ui_session_id, owner_transport, owner_session_record, session_history_delivery)`` of the
     ORIGINATING session, captured BEFORE building any child: AIAgent construction
-    clobbers the HERMES_SESSION_ID ContextVar/os.environ with the subagent's id.  The wake-
+    clobbers the HERMES_SESSION_ID ContextVar with the subagent's id. The wake-
     capability flag rides the same request-scoped binding and is captured here for the same
     reason — and fails closed: a binding that never declared it (or a read error) leaves the
     session treated as non-wake-capable (#98619)."""

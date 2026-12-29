@@ -11,14 +11,17 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from agent import turn_boundary_handoff as boundary
+from gateway.session_context import scoped_current_session_id
 from run_agent import AIAgent
 from tests.fixtures.storage_read import conversation
 from tests.fixtures.legacy_seed import create_session, owner_store
 
 
 @pytest.fixture(autouse=True)
-def _quiet(monkeypatch):
+def _isolate_agent(monkeypatch):
     monkeypatch.setattr("agent.title_generator.maybe_auto_title", lambda *args, **kwargs: None)
+    with scoped_current_session_id():
+        yield
 
 
 def _tool_defs(*names):

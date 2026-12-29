@@ -1074,6 +1074,8 @@ class DockerEnvironment(BaseEnvironment):
         """
         passthrough_env, unset_names = self._resolve_passthrough_env()
         exec_env = {**self._env, **passthrough_env}
+        exec_env.pop("HERMES_SESSION_ID", None)
+        unset_names.discard("HERMES_SESSION_ID")
         for name in unset_names:
             exec_env.pop(name, None)
         self._init_unset_passthrough_names = tuple(sorted(unset_names))
@@ -1114,9 +1116,19 @@ class DockerEnvironment(BaseEnvironment):
         unset_names: tuple[str, ...] = ()
         env_values: dict[str, str] = {}
         if login:
+            from gateway.session_context import bound_session_env
+            from tools.env_passthrough import is_env_passthrough
+
             cmd.extend(self._init_env_args)
             env_values = dict(getattr(self, "_init_env_values", {}))
             unset_names = getattr(self, "_init_unset_passthrough_names", ())
+            session_key = "HERMES_SESSION_ID"
+            if session_key in self._forward_env or is_env_passthrough(session_key):
+                if session_id := bound_session_env(session_key):
+                    cmd.extend(("-e", session_key))
+                    env_values[session_key] = session_id
+                else:
+                    unset_names += (session_key,)
         elif self._profile_scoped_passthrough:
             runtime_args, unset_names, env_values = self._build_runtime_env_args_with_unsets()
             cmd.extend(runtime_args)

@@ -255,10 +255,8 @@ def _apply_profile_home(env: dict) -> None:
 
 def _inject_session_context_env(env: dict) -> None:
     """Bridge gateway session ContextVars (HERMES_SESSION_*) into a child env.
-    Cross-session leak guard: the vars' last-writer-wins ``os.environ`` mirror may
-    belong to another turn on a concurrent multi-session host, so once the session
-    context is engaged ContextVars are authoritative — a bound value (incl. "") wins
-    and an _UNSET var is STRIPPED, not inherited. An unengaged CLI keeps the mirror.
+    A bound value (including "") wins; once the session context is engaged, an _UNSET
+    var is removed from the inherited environment.
     Then the plugins' values for the child's own session (``ctx.register_session_env``), minus
     every name :func:`_scrub_credentials` strips (Tier 1, incl. backend ``strip_env_keys``, and
     Tier 2), so a value never puts back a credential the scrub removed; ``None`` unsets a name."""
@@ -616,7 +614,7 @@ def strip_launch_profile_env(env: dict, target_home: str | Path | None = None, *
     residue_names = {
         key.upper() for key in
         set(load_env_file(launch_home / ".env")) | set(launch_dotenv_keys())
-        | set(TERMINAL_CONFIG_ENV_MAP.values()) | set(source_supplied_names())
+        | set(TERMINAL_CONFIG_ENV_MAP.values()) | {"TERMINAL_DOCKER_IMAGE_PINNED"} | set(source_supplied_names())
         if not _is_global_env(key.upper()) or key.upper().startswith("TERMINAL_")} - managed_names
     drop_bridge_markers(env)  # the LAUNCH profile's YAML values and their markers, never the target's
     for key in [k for k in env if k.upper() in residue_names]:

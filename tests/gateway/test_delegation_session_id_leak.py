@@ -22,7 +22,7 @@ def _isolate_session_context():
     saved_env = os.environ.get("HERMES_SESSION_ID")
     saved_ctx = _SESSION_ID.get()
     _SESSION_ID.set(_UNSET)
-    os.environ.pop("HERMES_SESSION_ID", None)
+    os.environ["HERMES_SESSION_ID"] = "launch-session"
     try:
         yield
     finally:
@@ -40,11 +40,11 @@ def _construct_child(session_id: str) -> tuple[object, str | None]:
         return _SESSION_ID.get(), os.environ.get("HERMES_SESSION_ID")
 
 
-def test_root_agent_keeps_contextvar_and_environment_in_sync():
+def test_root_agent_leaves_launch_environment_unchanged():
     set_current_session_id("parent-session")
 
     assert _SESSION_ID.get() == "parent-session"
-    assert os.environ["HERMES_SESSION_ID"] == "parent-session"
+    assert os.environ["HERMES_SESSION_ID"] == "launch-session"
     assert get_session_env("HERMES_SESSION_ID") == "parent-session"
 
 
@@ -54,9 +54,9 @@ def test_child_construction_restores_both_parent_id_paths():
     inside_context, inside_environment = _construct_child("child-session")
 
     assert inside_context == "child-session"
-    assert inside_environment == "parent-session"
+    assert inside_environment == "launch-session"
     assert _SESSION_ID.get() == "parent-session"
-    assert os.environ["HERMES_SESSION_ID"] == "parent-session"
+    assert os.environ["HERMES_SESSION_ID"] == "launch-session"
     assert get_session_env("HERMES_SESSION_ID") == "parent-session"
 
 
@@ -66,11 +66,11 @@ def test_child_execution_binds_own_id_then_restores_parent():
     with delegated_child_context("child-session"):
         assert _SESSION_ID.get() == "child-session"
         assert get_session_env("HERMES_SESSION_ID") == "child-session"
-        assert os.environ["HERMES_SESSION_ID"] == "parent-session"
+        assert os.environ["HERMES_SESSION_ID"] == "launch-session"
 
     assert _SESSION_ID.get() == "parent-session"
     assert get_session_env("HERMES_SESSION_ID") == "parent-session"
-    assert os.environ["HERMES_SESSION_ID"] == "parent-session"
+    assert os.environ["HERMES_SESSION_ID"] == "launch-session"
 
 
 def test_child_subprocess_environment_receives_child_id():
@@ -82,7 +82,7 @@ def test_child_subprocess_environment_receives_child_id():
         )
 
     assert child_env["HERMES_SESSION_ID"] == "child-session"
-    assert os.environ["HERMES_SESSION_ID"] == "parent-session"
+    assert os.environ["HERMES_SESSION_ID"] == "launch-session"
     assert _SESSION_ID.get() == "parent-session"
 
 
@@ -111,13 +111,13 @@ def test_parallel_children_keep_parent_environment_and_own_contexts():
         context_id, subprocess_id, environment_id, after_context = observation
         assert context_id == child_id
         assert subprocess_id == child_id
-        assert environment_id == "parent-session"
+        assert environment_id == "launch-session"
         # ThreadPoolExecutor workers do not inherit the caller's ContextVar;
         # the scope must restore that worker's original unset value.
         assert after_context is _UNSET
 
     assert _SESSION_ID.get() == "parent-session"
-    assert os.environ["HERMES_SESSION_ID"] == "parent-session"
+    assert os.environ["HERMES_SESSION_ID"] == "launch-session"
 
 
 def test_nested_child_scope_restores_outer_child_then_parent():
@@ -130,14 +130,14 @@ def test_nested_child_scope_restores_outer_child_then_parent():
         assert get_session_env("HERMES_SESSION_ID") == "child-outer"
 
     assert get_session_env("HERMES_SESSION_ID") == "parent-session"
-    assert os.environ["HERMES_SESSION_ID"] == "parent-session"
+    assert os.environ["HERMES_SESSION_ID"] == "launch-session"
 
 
-def test_root_rotation_still_updates_both_paths_after_child():
+def test_root_rotation_updates_only_its_context_after_child():
     set_current_session_id("parent-v1")
     _construct_child("child-session")
 
     set_current_session_id("parent-v2")
 
     assert _SESSION_ID.get() == "parent-v2"
-    assert os.environ["HERMES_SESSION_ID"] == "parent-v2"
+    assert os.environ["HERMES_SESSION_ID"] == "launch-session"

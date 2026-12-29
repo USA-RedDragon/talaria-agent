@@ -262,7 +262,7 @@ class _SandboxEnv:
 def _sandbox_session(registry, monkeypatch, env) -> ProcessSession:
     session = _session("proc_sandbox", pid=4242, pid_scope="sandbox", env_ref=env, notify_on_complete=True)
     registry._running[session.id] = session
-    monkeypatch.setattr(module.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(session._poll_kick, "wait", lambda _timeout: False)
     monkeypatch.setattr(registry, "_write_checkpoint", lambda *_a, **_k: None)
     monkeypatch.setattr(registry, "_post_kill_survivors", lambda _session: [])
     return session

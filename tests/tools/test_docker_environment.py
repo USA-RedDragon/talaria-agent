@@ -1892,6 +1892,32 @@ def test_forwarded_secret_values_never_in_argv(monkeypatch):
     assert (kw.get("env") or {}).get("GITLAB_TOKEN") == secret
 
 
+def test_docker_login_fallback_rebinds_the_session_id_for_each_spawn(monkeypatch):
+    from gateway.session_context import scoped_current_session_id
+
+    key = "HERMES_SESSION_ID"
+    env = _make_execute_only_env([key])
+    monkeypatch.setattr(docker_env, "load_hermes_env_vars", dict)
+    calls = []
+    monkeypatch.setattr(docker_env, "_popen_bash", lambda cmd, stdin_data=None, **kw: calls.append((cmd, kw)))
+
+    with scoped_current_session_id("creator-session"):
+        env._init_env_args = env._build_init_env_args()
+    with scoped_current_session_id("current-session"):
+        env._run_bash("true", login=True)
+        env._run_bash("true")
+    with scoped_current_session_id(""):
+        env._run_bash("true", login=True)
+
+    for cmd, kw in calls[:2]:
+        assert key in cmd
+        assert kw["env"][key] == "current-session"
+    assert key not in env._init_env_values
+    cmd, kw = calls[2]
+    assert key not in (kw.get("env") or {})
+    assert f"unset {key}" in cmd[-1]
+
+
 def test_docker_run_secret_values_never_in_argv(monkeypatch):
     """Regression #96268 for the `docker run -d` container-start path."""
     secret = "run-time-secret-value"

@@ -19,6 +19,7 @@ def test_secondary_worker_env_drops_launch_terminal_policy_and_env_settings(tmp_
     monkeypatch.setenv('HERMES_MODEL', 'launch-model')
     monkeypatch.setenv('TERMINAL_ENV', 'docker')
     monkeypatch.setenv('TERMINAL_CWD', str(root))
+    monkeypatch.setenv('TERMINAL_DOCKER_IMAGE_PINNED', '1')
     set_multiplex_active(True)
     try:
         env = _worker_env(SimpleNamespace(profile_id=str(beta)))

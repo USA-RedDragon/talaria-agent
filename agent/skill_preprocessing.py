@@ -3,6 +3,7 @@ inline ``!`cmd``` shell expansion."""
 
 import json
 import logging
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -44,12 +45,13 @@ def substitute_template_vars(content: str, skill_dir: Path | None, session_id: s
     return _SKILL_TEMPLATE_RE.sub(lambda m: values[m.group(1)] or m.group(0), content)
 
 
-def run_inline_shell(command: str, cwd: Path | None, timeout: int) -> str:
+def run_inline_shell(command: str, cwd: Path | None, timeout: int, *, session_id: str | None = None) -> str:
     """Run one inline-shell snippet and return its stdout (trimmed; stderr when
     stdout is empty). Failures return an ``[inline-shell ...]`` marker instead
     of raising, so one bad snippet can't wreck the whole skill message."""
     _popen_kwargs = {"creationflags": windows_hide_flags()} if IS_WINDOWS else {}
     from agent.delegation_context import delegated_child_subprocess_env
+    from gateway.session_context import _UNSET, _bound_session_value
     from tools.hosted_tool_policy import host_feature_refusal
     if refusal := host_feature_refusal("skill_inline_shell", "Inline skill shell"):
         return f"[inline-shell refused: {refusal}]"
@@ -60,6 +62,13 @@ def run_inline_shell(command: str, cwd: Path | None, timeout: int) -> str:
             # launcher. Reuse the terminal's native Git Bash resolution.
             from tools.environments.local import _find_bash
             bash = _find_bash()
+        child_env = delegated_child_subprocess_env()
+        bound = _bound_session_value("HERMES_SESSION_ID")
+        session_id = session_id if bound is _UNSET else bound
+        if session_id is not None:
+            if child_env is None:
+                child_env = os.environ.copy()
+            child_env["HERMES_SESSION_ID"] = session_id
         completed = subprocess.run(
             [bash, "-c", command],
             cwd=str(cwd) if cwd else None,
@@ -68,7 +77,7 @@ def run_inline_shell(command: str, cwd: Path | None, timeout: int) -> str:
             timeout=max(1, int(timeout)),
             check=False,
             stdin=subprocess.DEVNULL,
-            env=delegated_child_subprocess_env(),
+            env=child_env,
             **_popen_kwargs,
         )
     except subprocess.TimeoutExpired:
@@ -89,13 +98,13 @@ def run_inline_shell(command: str, cwd: Path | None, timeout: int) -> str:
     return elide(output, _INLINE_SHELL_MAX_OUTPUT)
 
 
-def expand_inline_shell(content: str, skill_dir: Path | None, timeout: int) -> str:
+def expand_inline_shell(content: str, skill_dir: Path | None, timeout: int, *, session_id: str | None = None) -> str:
     """Replace every !`cmd` snippet with its stdout, run with the skill dir as CWD."""
     if "!`" not in content:
         return content
     def _replace(match: re.Match) -> str:
         cmd = match.group(1).strip()
-        return run_inline_shell(cmd, skill_dir, timeout) if cmd else ""
+        return run_inline_shell(cmd, skill_dir, timeout, session_id=session_id) if cmd else ""
     return _INLINE_SHELL_RE.sub(_replace, content)
 
 
@@ -155,5 +164,7 @@ def preprocess_skill_content(
     if cfg.get("template_vars", True):
         content = substitute_template_vars(content, skill_dir, session_id)
     if cfg.get("inline_shell", False) and not _is_community_hub_skill(skill_dir):
-        content = expand_inline_shell(content, skill_dir, int(cfg.get("inline_shell_timeout", 10) or 10))
+        content = expand_inline_shell(
+            content, skill_dir, int(cfg.get("inline_shell_timeout", 10) or 10), session_id=session_id,
+        )
     return content

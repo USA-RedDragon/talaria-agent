@@ -46,10 +46,18 @@ def resolve_passthrough_env(explicit_forward: Iterable[str] = (),
     implicit_forward = {k for k in passthrough_keys if not _is_hermes_internal_secret(k)}
     forward_keys = set(explicit_forward) | {
         k for k in implicit_forward if not _is_provider_env_blocklisted(k)}
-    hermes_env = hermes_env_loader() if forward_keys else {}
+    from gateway.session_context import bound_session_env
+
+    hermes_env = hermes_env_loader() if forward_keys - {"HERMES_SESSION_ID"} else {}
     exec_env: dict[str, str] = {}
     unset_names: set[str] = set()
     for key in sorted(forward_keys):
+        if key == "HERMES_SESSION_ID":
+            if session_id := bound_session_env(key):
+                exec_env[key] = session_id
+            else:
+                unset_names.add(key)
+            continue
         value = os.getenv(key) or hermes_env.get(key)
         if resolve_passthrough_value is not None:
             value = resolve_passthrough_value(key, value)

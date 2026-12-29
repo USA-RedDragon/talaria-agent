@@ -86,6 +86,19 @@ def test_terminal_descendants_cannot_mutate_even_after_task_is_removed(tmp_path,
     conn.close()
 
 
+def test_worker_completion_records_its_bound_session(tmp_path, monkeypatch):
+    from gateway.session_context import scoped_current_session_id
+
+    conn, own, _ = _worker_board(tmp_path, monkeypatch)
+    monkeypatch.setenv("HERMES_SESSION_ID", "unrelated-launch-session")
+    try:
+        with scoped_current_session_id("kanban-worker-session"):
+            assert json.loads(kanban_tools._handle_complete({"summary": "worker handoff"}))["ok"]
+        assert kb.latest_run(conn, own).metadata["worker_session_id"] == "kanban-worker-session"
+    finally:
+        conn.close()
+
+
 def test_task_shell_does_not_inherit_the_workers_kanban_source(tmp_path, monkeypatch):
     """``hermes chat -q`` in a task shell would send ``kanban``, a label only the gateway mints."""
     from agent.session_source import session_source_for

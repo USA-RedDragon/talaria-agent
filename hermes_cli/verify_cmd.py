@@ -89,13 +89,14 @@ def _record_evidence(root: Path, recipe, result, *, partial: bool) -> None:
     """
     try:
         from agent.verification_evidence import record_verify_run
+        from gateway.session_context import get_session_env
 
         tails = [f"[{p.phase}] {p.command}\n{p.output_tail}" for p in result.phases if p.output_tail]
         if result.readiness is not None:
             tails.append(f"[start] {recipe.start} -> {_readiness_status(result.readiness)}")
         record_verify_run(
             root=root,
-            session_id=os.environ.get("HERMES_SESSION_ID"),
+            session_id=get_session_env("HERMES_SESSION_ID") or None,
             ok=result.ok,
             command="hermes verify",
             scope="targeted" if partial else "full",

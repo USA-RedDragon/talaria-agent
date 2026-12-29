@@ -48,9 +48,15 @@ def make_args(path, **overrides):
 
 @pytest.fixture
 def hermes_home(tmp_path, monkeypatch):
+    from gateway.session_context import _SESSION_ID, _UNSET
+
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes-home"))
     monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
-    return tmp_path
+    token = _SESSION_ID.set(_UNSET)
+    try:
+        yield tmp_path
+    finally:
+        _SESSION_ID.reset(token)
 
 
 def _workspace(tmp_path, *, scripts=None, manifest_recipe=None):
@@ -124,6 +130,17 @@ def test_cli_run_uses_hermes_session_id_env(hermes_home, capsys, monkeypatch):
     project = _workspace(hermes_home, manifest_recipe={"name": "Fake", "test": ["echo ok"]})
     run_verify_command(make_args(project))
     assert verification_status(session_id="sess-42", cwd=project)["status"] == "passed"
+
+
+def test_cli_run_prefers_bound_session_over_launch_env(hermes_home, monkeypatch):
+    from gateway.session_context import scoped_current_session_id
+
+    monkeypatch.setenv("HERMES_SESSION_ID", "unrelated-launch-session")
+    project = _workspace(hermes_home, manifest_recipe={"name": "Fake", "test": ["echo ok"]})
+    with scoped_current_session_id("verify-session"):
+        assert run_verify_command(make_args(project)) == 0
+    assert verification_status(session_id="verify-session", cwd=project)["status"] == "passed"
+    assert verification_status(session_id="unrelated-launch-session", cwd=project)["status"] == "unverified"
 
 
 def test_cli_verify_clears_stale_on_editing_session(hermes_home, capsys):

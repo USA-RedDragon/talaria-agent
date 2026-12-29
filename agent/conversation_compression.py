@@ -1508,11 +1508,8 @@ def _mark_compression_blocked_transient(agent: Any, compressor: Any, reason: str
 
 def _rebind_session_context(session_id: str) -> None:
     """Point the worker thread's session ContextVar and log context at ``session_id``."""
-    try:
-        from gateway.session_context import set_current_session_id
-        set_current_session_id(session_id)
-    except Exception:
-        os.environ["HERMES_SESSION_ID"] = session_id
+    from gateway.session_context import set_current_session_id
+    set_current_session_id(session_id)
     with contextlib.suppress(Exception):
         from hermes_logging import set_session_context
         set_session_context(session_id)

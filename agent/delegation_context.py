@@ -36,7 +36,7 @@ def delegated_child_context(session_id: str | None = None, goal: str | None = No
     token = _DELEGATED_CHILD_CONTEXT.set(True)
     goal_token = _DELEGATED_CHILD_GOAL.set(" ".join(str(goal or "").split()))
     try:
-        from gateway.session_context import scoped_current_session_id  # lazy: it calls is_delegated_child_context()
+        from gateway.session_context import scoped_current_session_id
 
         with scoped_current_session_id(session_id):
             yield
