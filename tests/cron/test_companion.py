@@ -333,6 +333,13 @@ def test_gate_shows_what_he_wrote_in_the_source_chat_since_the_item(store_dir, c
 
 def test_cli_gate_and_discover_use_the_profile_home(tmp_path, monkeypatch, chats, capsys):
     from cron.scripts import companion as cli
+
+    class FixtureClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return _at(5, 10).astimezone(tz)
+
+    monkeypatch.setattr(companion, "datetime", FixtureClock)
     home = tmp_path / "home"
     (home / "cron" / "output").mkdir(parents=True)
     import shutil
