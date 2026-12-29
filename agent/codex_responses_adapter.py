@@ -755,14 +755,14 @@ def _chat_messages_to_responses_input(
     elif any(isinstance(m, dict) and isinstance(m.get("content"), list) for m in messages):
         cache_event("replay.bypass_parts")
     else:
-        from agent.codex_round import RequestPrefix, snapshot
+        from agent.codex_round import RequestPrefix
 
         key = (replay_scope, current_issuer_kind, current_issuer_model, replay_encrypted_reasoning,
                drop_replay_item_ids, native_compaction_eligible)
         prefix = RequestPrefix(replay_cache, "replay", key, messages)
         if prefix.state:
             start = prefix.start
-            items = snapshot(prefix.output)
+            items = prefix.copy_output()
             sources, seen, ids = prefix.state
             item_sources = [messages[i] for i in sources]
             seen_item_ids = seen.copy()

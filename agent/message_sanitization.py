@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 from functools import partial
 from typing import Any, Callable, Iterable, NamedTuple
@@ -141,6 +142,31 @@ _sanitize_messages_non_ascii = partial(_sanitize_messages, fix=_strip_non_ascii,
 _sanitize_tools_non_ascii = _sanitize_structure_non_ascii
 
 
+def _sanitize_plain_outbound_surrogates(payload: dict) -> None:
+    stack = [payload]
+    while stack:
+        node = stack.pop()
+        is_list = type(node) is list
+        if type(node) is dict:
+            items = node.items()
+        elif is_list:
+            items = enumerate(node)
+        else:
+            _sanitize_structure_surrogates(node)
+            continue
+        for key, value in items:
+            kind = type(value)
+            if kind is str and (is_list or type(key) is str):
+                if not value.isascii():
+                    fixed = _sanitize_surrogates(value)
+                    if fixed != value:
+                        node[key] = fixed
+            elif isinstance(value, str):
+                _fix_str_field(node, key, _sanitize_surrogates)
+            elif isinstance(value, (dict, list)):
+                stack.append(value)
+
+
 def sanitize_outbound_kwargs(agent: Any, api_kwargs: dict) -> None:
     """Outbound-request chokepoint for every built kwargs dict (main loop and iteration summary).
 
@@ -149,7 +175,12 @@ def sanitize_outbound_kwargs(agent: Any, api_kwargs: dict) -> None:
     payload json.dumps()-safe. The ASCII strip is opt-in via the recovery flag set after an
     ASCII-codec rejection.
     """
-    _sanitize_structure_surrogates(api_kwargs)
+    if (os.environ.get("TALARIA_NATIVE_ROUND") == "on"
+            and getattr(agent, "provider", None) == "openai-codex"
+            and getattr(agent, "api_mode", None) == "codex_responses"):
+        _sanitize_plain_outbound_surrogates(api_kwargs)
+    else:
+        _sanitize_structure_surrogates(api_kwargs)
     if agent._force_ascii_payload:
         # ``tools`` is built from ``agent.tools`` per attempt and usually aliases it; detach
         # before the in-place strip so the retry never rewrites the canonical tool schemas.

@@ -10,6 +10,7 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import os
 import re
 import time
 from dataclasses import dataclass, field, fields
@@ -1233,7 +1234,10 @@ def _redecorate_prompt_cache_for_provider(
 
     strip_anthropic_cache_control(messages)
     planned_tools = strip_anthropic_tool_cache_control(
-        tools_for_api if tools_for_api is not None else getattr(agent, "tools", [])
+        tools_for_api if tools_for_api is not None else getattr(agent, "tools", []),
+        plain_json=(os.environ.get("TALARIA_NATIVE_ROUND") == "on"
+                    and getattr(agent, "api_mode", None) == "codex_responses"
+                    and getattr(agent, "provider", None) == "openai-codex"),
     )
     if prepared is not None and getattr(agent, "provider", None) == "moa":
         # Prepared MoA state is canonical: the synchronous acting-aggregator

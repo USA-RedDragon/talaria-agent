@@ -1566,12 +1566,12 @@ def build_api_messages(
           and not (isinstance(current_turn_message, dict) and extract_api_content_sidecar(current_turn_message))):
         cache_event("history.bypass_injection")
     else:
-        from agent.codex_round import RequestPrefix, snapshot
+        from agent.codex_round import RequestPrefix
 
         key = (agent.session_id, agent.model, agent.base_url, agent._reasoning_replay_route(),
                collapse_enabled(agent), len(replayed_prefix))
         prefix = RequestPrefix(cache, "history", key, canonical_messages[:-1])
-        api_messages = snapshot(prefix.output)
+        api_messages = prefix.copy_output()
     pending = prefix.tail + canonical_messages[-1:] if prefix is not None else canonical_messages
     for idx, msg in enumerate(pending, len(api_messages)):
         # Structural clone, NOT msg.copy(): in-place transforms below must not reach

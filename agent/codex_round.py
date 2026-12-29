@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections import OrderedDict
 from sys import getsizeof
 from threading import RLock
@@ -289,6 +290,16 @@ _PREFIX_EVENTS = {
 }
 
 
+def _copy_assembly_output(value):
+    copied = value.copy()
+    items = value.items() if type(value) is dict else enumerate(value)
+    for key, child in items:
+        kind = type(child)
+        if kind is dict or kind is list:
+            copied[key] = _copy_assembly_output(child)
+    return copied
+
+
 class RequestPrefix:
     """Project a detached suffix and publish its continuation only after success."""
 
@@ -296,6 +307,7 @@ class RequestPrefix:
         self.cache, self.field, self.key = cache, field, key
         self.output, self.state, self.start = [], None, 0
         self.source, self.size = [], 0
+        self._compare = assembly_prefix_matcher()
         prior = cache.get(field)
         events = _PREFIX_EVENTS[field]
         if prior:
@@ -303,7 +315,7 @@ class RequestPrefix:
                 phase_cpu.cache_event(events["invalidate_scope"])
             elif len(prior[1]) > len(rows):
                 phase_cpu.cache_event(events["invalidate_shortened"])
-            elif not all(map(matches, prior[1], rows)):
+            elif not all(map(self._compare, prior[1], rows)):
                 phase_cpu.cache_event(events["invalidate_revision"])
             else:
                 _, self.source, self.output, self.state, self.size = prior
@@ -330,6 +342,12 @@ class RequestPrefix:
         self.tail = snapshot(revision) + rows[self.end :]
         if not revision:
             self.cache = None
+
+    def copy_output(self):
+        """Detach already-validated cached output without revalidating its leaves."""
+        if self._compare is _match_assembly_row:
+            return _copy_assembly_output(self.output)
+        return snapshot(self.output)
 
     def save(self, output, state=None):
         if self.cache is None:
@@ -379,6 +397,35 @@ def _estimate_snapshot(value):
     return saved, structure + getsizeof(saved), text
 
 
+def _match_assembly_row(saved, current):
+    if saved is current:
+        return True
+    kind = type(saved)
+    if kind is not type(current):
+        return False
+    if kind is dict:
+        if len(saved) != len(current):
+            return False
+        for (key, left), (other, right) in zip(saved.items(), current.items()):
+            if key is not other and (type(other) is not str or key != other):
+                return False
+            if left is not right and not _match_assembly_row(left, right):
+                return False
+        return True
+    if kind is list:
+        size = len(saved)
+        if size != len(current):
+            return False
+        if size == 1:
+            return _match_assembly_row(saved[0], current[0])
+        return all(map(_match_assembly_row, saved, current))
+    return saved.hex() == current.hex() if kind is float else saved == current
+
+
+def assembly_prefix_matcher():
+    return _match_assembly_row if os.environ.get("TALARIA_NATIVE_ROUND") == "on" else matches
+
+
 def estimate_messages(cache, messages, *, charge_stale_thinking):
     """Reprice revised rows independently: a volatile system prompt must not evict history."""
     from agent.image_token_cost import current_image_token_cost
@@ -394,12 +441,13 @@ def estimate_messages(cache, messages, *, charge_stale_thinking):
     entries = []
     total = size = text = 0
     hit = revised = False
+    compare = assembly_prefix_matcher()
     for index, row in enumerate(messages):
         if index >= _MAX_ITEMS:
             phase_cpu.cache_event("estimate.skip_items")
             break
         prior = previous[index] if index < len(previous) else None
-        if prior is not None and matches(prior[0], row):
+        if prior is not None and compare(prior[0], row):
             saved, tokens, retained, borrowed = prior
             if price != cost:
                 tokens = None

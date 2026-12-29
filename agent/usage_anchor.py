@@ -52,8 +52,9 @@ def _cached_fingerprints(messages: list[dict[str, Any]], base_count: int, round_
     """Budget borrowed immutable content separately from detached structure, up to 1M tokens of wide text."""
     from sys import getsizeof
 
-    from agent.codex_round import _retained_size, matches, snapshot
+    from agent.codex_round import _retained_size, assembly_prefix_matcher, snapshot
 
+    matches = assembly_prefix_matcher()
     previous = round_cache.get("usage_prefix", ())
     entries = []
     fps = []
@@ -93,8 +94,9 @@ def _cached_fingerprints(messages: list[dict[str, Any]], base_count: int, round_
 
 
 def _same_prefix(previous, messages):
-    from agent.codex_round import matches
+    from agent.codex_round import assembly_prefix_matcher
 
+    matches = assembly_prefix_matcher()
     for (saved, _, _), msg in zip(previous, messages):
         if type(msg) is not dict:
             return False

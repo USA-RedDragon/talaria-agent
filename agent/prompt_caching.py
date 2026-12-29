@@ -414,9 +414,38 @@ def _strip_prior_decoration(messages: list[dict[str, Any]]) -> list[dict[str, An
     return messages
 
 
-def strip_anthropic_tool_cache_control(tools: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+def _copy_plain_tool_schema(value, memo):
+    kind = type(value)
+    if kind is not dict and kind is not list:
+        if value is None or kind in (str, int, float, bool):
+            return value
+        raise TypeError("not a plain JSON value")
+    if (previous := memo.get(id(value))) is not None:
+        return previous
+    copied = value.copy()
+    memo[id(value)] = copied
+    if kind is dict:
+        for key, child in value.items():
+            if type(key) is not str:
+                raise TypeError("not a plain JSON key")
+            copied[key] = _copy_plain_tool_schema(child, memo)
+    else:
+        for index, child in enumerate(value):
+            copied[index] = _copy_plain_tool_schema(child, memo)
+    return copied
+
+
+def strip_anthropic_tool_cache_control(
+    tools: list[dict[str, Any]] | None, *, plain_json: bool = False,
+) -> list[dict[str, Any]]:
     """Return copied tools without request-local Anthropic cache markers."""
-    cleaned = copy.deepcopy(tools or [])
+    if plain_json:
+        try:
+            cleaned = _copy_plain_tool_schema(tools or [], {})
+        except (TypeError, RecursionError):
+            cleaned = copy.deepcopy(tools or [])
+    else:
+        cleaned = copy.deepcopy(tools or [])
     for tool in cleaned:
         if isinstance(tool, dict):
             tool.pop("cache_control", None)
