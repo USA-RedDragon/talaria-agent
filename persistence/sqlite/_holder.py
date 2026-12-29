@@ -27,6 +27,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional, TypeVar, cast
 
+from agent.phase_cpu import phase_function
 from hermes_constants import mkdir_under_hermes_home
 from persistence.sqlite._state.common import escape_like as _escape_like, stat_db_file_identity as _stat_db_file_identity
 from persistence.sqlite._state.holders import read_only_db_uri
@@ -1685,6 +1686,7 @@ class StoreHolder:
             batch.append(self._token_queue.popleft())
         return batch
 
+    @phase_function("gateway.background.token_batch")
     def _apply_claimed_batch(self, batch) -> bool:
         """Advance the FIFO fence only on settlement. A known lock refusal puts
         the original (not coalesced) entries back, retaining their sequence numbers."""

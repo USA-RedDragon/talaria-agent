@@ -50,6 +50,16 @@ can repeat across older cursors. `gap` means no link at this cursor;
 flag failed replay checks. `normalized`, `handoffs` and `unmovable` describe
 loaded windows. A handoff does not preclude `saved` (publication before trimming).
 
+`gateway.worker.<group>.unscoped` measures CPU outside root scopes on worker threads
+that entered instrumentation, including startup before their first scope and the tail
+at thread retirement. It reuses the boundary clocks. Counts are gaps, not jobs;
+wall time is zero. A live worker's unfinished gap posts at the next root scope
+or exit. Loop checkpoints take over from this accounting on loop threads. Neither
+threads that never enter instrumentation nor CPU in still-open spans are inferred
+from process CPU. `gateway.background.log_record` covers all file handlers per
+queued record; `gateway.background.token_batch` covers one claimed usage batch,
+including retries as separate attempts.
+
 Each row contains `cpu_ns`, `wall_ns`, and `count`. CPU is measured on the thread
 executing the work and is exclusive of nested measured spans. Completed spans
 are counted in the window when they close; a long phase can therefore charge

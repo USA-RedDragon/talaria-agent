@@ -64,6 +64,19 @@ def _model_usage(db, session_id):
 # =========================================================================
 
 
+def test_writer_charges_settled_batch(db):
+    from agent.phase_cpu import snapshot
+
+    create_session(db, "s-a", "test")
+    label = "gateway.background.token_batch"
+    before = snapshot().get(label, {}).get("count", 0)
+    db.queue_token_counts("s-a", input_tokens=5, api_call_count=1)
+    assert db.flush_token_counts()
+    db._stop_token_writer()
+    assert _totals(db, "s-a")["input_tokens"] == 5
+    assert snapshot()[label]["count"] == before + 1
+
+
 class TestOrdering:
     def test_deltas_apply_in_enqueue_order(self, db):
         """The writer applies deltas strictly in enqueue order, including

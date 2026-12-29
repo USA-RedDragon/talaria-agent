@@ -20,6 +20,7 @@ from pathlib import Path
 from time import monotonic as _monotonic
 from typing import Optional, Sequence
 
+from agent.phase_cpu import phase_function
 from hermes_constants import (
     get_config_path, get_hermes_home, mkdir_under_hermes_home, named_profile_is_deleted,
 )
@@ -839,6 +840,12 @@ _queue_atexit_registered = False
 _queue_state_lock = threading.Lock()
 
 
+class _FileQueueListener(QueueListener):
+    @phase_function("gateway.background.log_record")
+    def handle(self, record):
+        super().handle(record)
+
+
 class _NonFormattingQueueHandler(QueueHandler):
     """``QueueHandler`` for an in-process queue.
 
@@ -870,7 +877,7 @@ def _start_queue_listener_locked() -> None:
     global _queue_listener
     if _queue_listener is not None:
         _queue_listener.stop()
-    _queue_listener = QueueListener(_log_queue, *_queued_file_handlers, respect_handler_level=True)
+    _queue_listener = _FileQueueListener(_log_queue, *_queued_file_handlers, respect_handler_level=True)
     _queue_listener.start()
 
 

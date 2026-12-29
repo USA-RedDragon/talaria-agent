@@ -71,6 +71,31 @@ def test_live_read_is_coherent_during_retire_and_keeps_totals():
     assert phase_cpu.snapshot()["test.concurrent"]["count"] == 200
 
 
+def test_worker_gap_excludes_nested_work_and_retains_retirement_tail():
+    from agent import phase_cpu
+
+    label = "gateway.worker.pool.unscoped"
+
+    def work():
+        _burn(3_000_000)
+        with phase_cpu.phase("test.gap.outer"):
+            with phase_cpu.phase("test.gap.inner"):
+                _burn(10_000_000)
+        _burn(4_000_000)
+        with phase_cpu.phase("test.gap.last"):
+            _burn(5_000_000)
+        _burn(3_000_000)
+
+    before = phase_cpu.snapshot().get(label, {}).get("cpu_ns", 0)
+    worker = Thread(target=work, name="ThreadPoolExecutor-42_private-lane")
+    worker.start()
+    worker.join(timeout=3)
+    assert not worker.is_alive()
+    after = phase_cpu.snapshot()
+    assert "private-lane" not in repr(after)
+    assert after[label]["cpu_ns"] - before == pytest.approx(10_000_000, abs=2_000_000)
+
+
 def test_wait_is_wall_time_not_cpu_and_exception_is_counted():
     from agent import phase_cpu
 

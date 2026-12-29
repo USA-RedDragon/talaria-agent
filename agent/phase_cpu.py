@@ -1,7 +1,7 @@
 import gc
 from contextlib import contextmanager
 from functools import wraps
-from threading import RLock, local
+from threading import RLock, current_thread, get_native_id, local, main_thread
 from time import monotonic_ns, thread_time_ns
 from types import coroutine
 from weakref import ref
@@ -23,24 +23,48 @@ def _merge(target, source):
         target[name] = old_cpu + cpu, old_wall + wall, old_count + count
 
 
+def _worker_label():
+    thread = current_thread()
+    if thread is main_thread():
+        return None
+    for prefix, group in (
+        ("ThreadPoolExecutor-", "pool"), ("asyncio_", "asyncio"), ("AnyIO worker", "anyio"),
+        ("tool-call", "tool"), ("deadline-", "deadline"), ("hermes-gateway", "turn"),
+    ):
+        if thread.name.startswith(prefix):
+            return f"gateway.worker.{group}.unscoped"
+    return "gateway.worker.other.unscoped"
+
+
 class _ThreadCounters:
-    __slots__ = ("current", "loop", "loop_cpu", "loop_wall", "totals")
+    __slots__ = ("current", "last_cpu", "loop", "loop_cpu", "loop_wall", "totals", "worker")
 
     def __init__(self):
         self.current = None
         self.totals = {}
         self.loop = None
+        self.worker = _worker_label()
+        self.last_cpu = 0
+
+    def gap(self, now):
+        _record(self.totals, self.worker, now - self.last_cpu, 0)
 
 
 class _ThreadRetirement:
-    __slots__ = ("key",)
+    __slots__ = ("key", "state", "tid")
 
-    def __init__(self, totals):
+    def __init__(self, state):
+        self.state = state
+        self.tid = get_native_id()
+        totals = state.totals
         self.key = id(totals)
         with _REGISTRY_LOCK:
             _LIVE[self.key] = totals
 
     def __del__(self):
+        state = self.state
+        if state.worker and state.current is None and get_native_id() == self.tid:
+            state.gap(thread_time_ns())
         with _REGISTRY_LOCK:
             totals = _LIVE.pop(self.key, None)
             if totals:
@@ -49,7 +73,7 @@ class _ThreadRetirement:
 
 def _thread_counters():
     state = _ThreadCounters()
-    _LOCAL.retirement = _ThreadRetirement(state.totals)
+    _LOCAL.retirement = _ThreadRetirement(state)
     _LOCAL.state = state
     return state
 
@@ -109,10 +133,13 @@ class _Span:
         self.child_cpu = self.child_wall = 0
         self.start_wall = monotonic_ns()
         self.start_cpu = thread_time_ns()
+        if self.parent is None and state.worker:
+            state.gap(self.start_cpu)
         return self
 
     def __exit__(self, *_exc):
-        cpu = thread_time_ns() - self.start_cpu
+        now = thread_time_ns()
+        cpu = now - self.start_cpu
         wall = monotonic_ns() - self.start_wall
         parent = self.parent
         self.state.current = parent
@@ -122,6 +149,8 @@ class _Span:
         elif self.state.loop is not None:
             self.state.loop_cpu += cpu
             self.state.loop_wall += wall
+        elif self.state.worker:
+            self.state.last_cpu = now
         cpu -= self.child_cpu
         if self.deferred:
             self.total_cpu += cpu
@@ -317,6 +346,9 @@ def loop_checkpoint(loop):
     if state.loop is not None and state.loop() is loop:
         _record(state.totals, "gateway.loop.between_phases", now - state.loop_cpu, wall - state.loop_wall)
     else:
+        if state.worker:
+            state.gap(now)
+            state.worker = None
         state.loop = ref(loop)
     state.loop_cpu = now
     state.loop_wall = wall

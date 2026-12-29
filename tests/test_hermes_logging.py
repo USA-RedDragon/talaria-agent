@@ -66,6 +66,19 @@ def hermes_home(tmp_path, monkeypatch):
     return home
 
 
+def test_file_queue_charges_each_record_once_across_handlers(hermes_home):
+    from agent.phase_cpu import snapshot
+
+    hermes_logging.setup_logging(hermes_home=hermes_home, mode="gateway", log_level="INFO")
+    label = "gateway.background.log_record"
+    before = snapshot().get(label, {}).get("count", 0)
+    logging.getLogger("gateway.run").warning("worker timing witness")
+    hermes_logging.flush_log_queue()
+    for name in ("agent", "errors", "gateway"):
+        assert (hermes_home / "logs" / f"{name}.log").read_text().count("worker timing witness") == 1
+    assert snapshot()[label]["count"] == before + 1
+
+
 @pytest.fixture
 def liveness_clock(monkeypatch):
     """Drive the router's liveness-check clock so tests can cross the recheck interval
