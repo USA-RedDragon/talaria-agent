@@ -264,3 +264,42 @@ def test_steps_read_first_mount_sample_per_lane_without_rescanning_paths(home, m
     assert not reads
     df._CACHE["root"] = {**df._CACHE["root"], "fs": {paths[0]: ("/a", 1, 100)}}
     assert "/a has 1 B" in df.step_note(parent, kick=False)
+
+
+def test_quiet_lane_reuses_warning_decode_and_tree_but_observes_external_edits(home, monkeypatch):
+    import json
+
+    settings(monkeypatch, step_bytes=10)
+    child = Agent("root", "child")
+    visits = []
+
+    class Tree(dict):
+        def __iter__(self):
+            visits.append("tree")
+            return super().__iter__()
+
+    data = {"chat": "root", "tree": Tree(child="root"),
+            "entries": [{"by": "child", "path": "/work/file", "size": 15}]}
+    monkeypatch.setattr(cp, "_snapshot", lambda key: data)
+
+    def loads(raw):
+        visits.append("decode")
+        return json.loads(raw)
+
+    monkeypatch.setattr(df, "json", SimpleNamespace(loads=loads, dumps=json.dumps))
+    assert "Your files" in df.step_note(child, kick=False)
+    assert df.step_note(child, kick=False) is None
+    visits.clear()
+    assert df.step_note(child, kick=False) is None
+    assert not visits
+    state = df._state_file("root")
+    original = state.read_bytes()
+    stamp = state.stat().st_mtime_ns
+    changed = original.replace(b'"self:child": 1', b'"self:child": 0')
+    assert changed != original
+    state.write_bytes(changed)
+    os.utime(state, ns=(stamp, stamp))
+    monkeypatch.setattr(df, "_save_state", lambda *args: None)
+    for _ in range(2):
+        assert "Your files" in df.step_note(child, kick=False)
+    assert visits == ["decode"]

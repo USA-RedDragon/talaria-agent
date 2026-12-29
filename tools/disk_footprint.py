@@ -24,6 +24,7 @@ import posixpath
 import threading
 import time
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, Optional
 
 from agent.phase_cpu import phase_function
@@ -82,6 +83,7 @@ def settings() -> Settings:
 def reset() -> None:
     with _LOCK:
         _CACHE.clear()
+        _decoded_state.cache_clear()
         _SUMMARY.clear()
         _INFLIGHT.clear()
         _NEXT.clear()
@@ -303,10 +305,22 @@ def _state_file(key: str):
     return Path(get_hermes_home()) / "disk_footprint" / (cp._SAFE_KEY.sub("_", key)[:200] + ".json")
 
 
+@lru_cache(maxsize=8)
+def _decoded_state(path, text: str) -> dict:
+    return json.loads(text)
+
+
 def _load_state(key: str) -> dict:
     try:
-        d = json.loads(_state_file(key).read_text(encoding="utf-8"))
-        return d if isinstance(d, dict) else {}
+        path = _state_file(key)
+        text = path.read_text(encoding="utf-8")
+        d = _decoded_state(path, text) if len(text) <= 512 * 1024 else json.loads(text)
+        if not isinstance(d, dict):
+            return {}
+        state = d.copy()
+        if isinstance(d.get("warned"), dict):
+            state["warned"] = d["warned"].copy()
+        return state
     except Exception:
         return {}
 
@@ -340,6 +354,7 @@ class _Lanes:
     sums: dict
     coverage: cp._Coverage
     mounts: dict
+    children: dict
 
     def lane(self, me: str) -> list[dict]:
         return [self.entries[i] for i in self.members.get(me, ())]
@@ -365,8 +380,14 @@ def _build(data: dict, cache: Optional[dict], at: float, hit: Optional[_Lanes]) 
             chain = chains[creator] = cp._chain(data, entry, chat)
         for owner in chain:
             members.setdefault(owner, []).append(i)
+    children = {}
+    tree = data.get("tree") or {}
+    for child in sorted(tree):
+        parent = tree[child]
+        if isinstance(parent, str) and child != parent:
+            children.setdefault(parent, []).append(child)
     return _Lanes(data, cache, at, entries, members, _totals(entries, members, cache), coverage,
-                  _mounts(entries, members, cache))
+                  _mounts(entries, members, cache), children)
 
 
 def _mounts(entries: tuple, members: dict, cache: Optional[dict]) -> dict:
@@ -398,7 +419,7 @@ def _update_lanes(data: dict, cache: Optional[dict], at: float, hit: Optional[_L
     if any(old.get(k) != new.get(k) for k in ("sizes", "gone")):
         sums = _totals(hit.entries, hit.members, cache)
     mounts = hit.mounts if old.get("fs") is new.get("fs") else _mounts(hit.entries, hit.members, cache)
-    return _Lanes(data, cache, at, hit.entries, hit.members, sums, hit.coverage, mounts)
+    return _Lanes(data, cache, at, hit.entries, hit.members, sums, hit.coverage, mounts, hit.children)
 
 
 def _due(hit: Optional[_Lanes], data: dict, cache: Optional[dict], now: float) -> bool:
@@ -559,10 +580,7 @@ def step_note(agent: Any, now: Optional[float] = None, kick: bool = True) -> Opt
                 if big:
                     parts[-1] += " (largest: " + "; ".join(big) + ")"
 
-            tree = data.get("tree") or {}
-            for child in sorted(tree):
-                if tree[child] != me or child == me:
-                    continue
+            for child in lanes.children.get(me, ()):
                 ctotal = lanes.total(child)
                 cidx = int(ctotal // s.step_bytes) if s.step_bytes > 0 else 0
                 if cidx > replace_level(f"child:{child}", cidx):
