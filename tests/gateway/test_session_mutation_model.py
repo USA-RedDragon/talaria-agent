@@ -141,7 +141,7 @@ def test_model_receipt_changes_next_wire_and_branch_keeps_independent_history(tm
 class RecordingModel(CatalogModel):
     """A loopback endpoint that records each inference request's model and bearer."""
     def do_POST(self):
-        self.server.bearers.append(self.headers.get('Authorization'))
+        self.server.bearers.append((self.path, self.headers.get('Authorization')))
         super().do_POST()
 
 
@@ -227,7 +227,9 @@ def test_desktop_pick_resolves_a_provider_added_after_the_session_and_freezes_on
             sid, frozen_before = asyncio.run(run(desc))
         assert [r['model'] for r in origin.requests] == ['original']
         assert [r['model'] for r in picked.requests] == ['switched'], 'the next turn did not reach the pick'
-        assert picked.bearers == [f'Bearer {secret}']
+        assert [auth for path, auth in picked.bearers if path != '/api/show'] == [f'Bearer {secret}']
+        assert all(path in ('/api/show', '/v1/chat/completions') and auth == f'Bearer {secret}'
+                   for path, auth in picked.bearers)
         assert foreign.requests == [] and foreign.bearers == [], "another profile's provider was read"
         frozen = json.loads(receipt(sid)['config_json'])
         assert frozen['providers'] == {'loop': {
