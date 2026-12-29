@@ -65,13 +65,14 @@ beforeEach(() => {
   resetServerRequestsForTests()
 })
 
-afterEach(() => {
+afterEach(async () => {
   cleanup()
   releaseApprovalKey()
   clearAllPrompts()
   resetServerRequestsForTests()
   $activeSessionId.set(null)
   $gateway.set(null)
+  await new Promise(resolve => setTimeout(resolve, 0))
 })
 
 describe('PendingApprovalStack', () => {
