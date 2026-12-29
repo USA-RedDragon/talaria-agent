@@ -2514,7 +2514,7 @@ class _FireAudit:
 
 
 
-_DEVICE_WAIT_SECONDS = 60.0
+_DEVICE_WAIT_SECONDS = 120.0
 
 
 def run_job(
@@ -2578,12 +2578,13 @@ def run_job(
         model = setup.model
 
         from cron.device_startup import verify_device, wait_for_device
-        binding = wait_for_device(_get_hermes_home(), job_id, cancel_event, _DEVICE_WAIT_SECONDS)
+        binding, device_deadline = wait_for_device(_get_hermes_home(), job_id, cancel_event, _DEVICE_WAIT_SECONDS)
         # Open state.db only after every early-return gate has passed.
         _session_db = _open_cron_session_db(job)
         agent = _construct_cron_agent(AIAgent, job, _cfg, setup, workdir=scope.workdir, session_id=_cron_session_id,
                                       session_db=_session_db, persistence=_session_db)
-        verify_device(job_id, binding, agent)
+        verify_device(job_id, binding, agent, deadline=device_deadline, cancel_event=cancel_event,
+                      require_hub="device-agents" in (job.get("enabled_toolsets") or ()))
         _audit = _FireAudit(job, job_id, model)
 
         from gateway.session_cron import run_viewer

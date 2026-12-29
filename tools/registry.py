@@ -587,6 +587,21 @@ def invalidate_check_fn_cache() -> None:
         _check_fn_core_drop_warned.clear()
 
 
+def invalidate_tool_check_fn_cache(names: set[str]) -> None:
+    """Forget availability for just these tools in the active profile."""
+    global _check_fn_epoch
+    scope = check_fn_cache_scope()
+    if scope == CHECK_FN_CACHE_BYPASS:
+        return
+    keys = {(entry.check_fn, scope) for name in names if (entry := registry.get_entry(name)) and entry.check_fn}
+    with _check_fn_cache_lock:
+        if any(key in _check_fn_cache or key in _check_fn_last_good for key in keys):
+            _check_fn_epoch += 1
+        for key in keys:
+            _check_fn_cache.pop(key, None)
+            _check_fn_last_good.pop(key, None)
+
+
 def get_cached_check_fn_result(fn: Callable) -> Optional[bool]:
     """Cached verdict for *fn* if its TTL is still valid, else None. NEVER runs the probe:
     for read-only surfaces (dashboard panels) that must not do network/auth/SDK work."""
