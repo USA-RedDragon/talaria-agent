@@ -3029,7 +3029,7 @@ class _StreamingCall(StreamingWaitMonitor):
             "single-writer invariant (model=%s).", label, self.api_kwargs.get("model", "unknown"))
         return False
 
-    def _call_chat_completions(self, stream_attempt_id: int):
+    def _call_chat_completions(self, stream_attempt_id: int, *, batch=None):
         """Stream a chat completions response."""
         import httpx as _httpx
         base_timeout, read_timeout, conn_cap = self._stream_timeouts()
@@ -3051,8 +3051,9 @@ class _StreamingCall(StreamingWaitMonitor):
         tool_calls_acc = tool_calls.acc
         from agent.reasoning_carriers import StreamCarriers
         carriers = StreamCarriers()
-        from agent.server_tool_events import ServerToolEvents
+        from agent.server_tool_events import ServerToolEvents, _events as _server_tool_events
         server_tools = ServerToolEvents(self.agent)
+        emit_text = batch.text if batch is not None else self._emit_text
         finish_reason = model_name = usage_obj = None
         response_id = upstream_provider = None  # the provider's own id / serving upstream, from the chunks
         role = "assistant"
@@ -3077,6 +3078,8 @@ class _StreamingCall(StreamingWaitMonitor):
             return self._open_chat_stream({**next_api_kwargs, "stream": True, "timeout": timeout})
 
         def _flush_pending_stream_text():
+            if batch is not None:
+                batch.flush()
             pending_parts = list(pending_text_parts)
             pending_text_parts.clear()
             for text in pending_parts:
@@ -3145,6 +3148,8 @@ class _StreamingCall(StreamingWaitMonitor):
                 reasoning_text = delta.model_extra.get("reasoning_content") or delta.model_extra.get("reasoning")
             # A profile-declared text carrier doubles as the readable reasoning.
             reasoning_text = carriers.feed(delta, reasoning_text)
+            if batch is not None and _server_tool_events(delta):
+                batch.flush()
             server_tools.feed(delta)
             if reasoning_text:
                 # Summary-part models omit the separator between markdown blocks; re-insert it.
@@ -3177,6 +3182,8 @@ class _StreamingCall(StreamingWaitMonitor):
                 detail_display_parts.append(detail_text)
             display_reasoning = detail_text or reasoning_text
             if display_reasoning:
+                if batch is not None:
+                    batch.flush()
                 self._emit_reasoning(display_reasoning)
                 if reasoning_watch.feed(reasoning_text) or detail_watch.feed(detail_text):
                     runaway = "reasoning"
@@ -3198,6 +3205,8 @@ class _StreamingCall(StreamingWaitMonitor):
                     runaway = "content"
                     break
                 if tool_calls_acc:
+                    if batch is not None:
+                        batch.flush()
                     self._route_suppressed_text(delta_content)
                 elif (pending_text_parts or _provider_stream_text_may_be_sse(delta_content)
                         # A shim cannot follow text already released to the display, so the
@@ -3209,7 +3218,7 @@ class _StreamingCall(StreamingWaitMonitor):
                         _flush_pending_stream_text()
                     continue
                 else:
-                    self._emit_text(delta_content)
+                    emit_text(delta_content)
 
             delta_tool_calls = getattr(delta, "tool_calls", None)
             if delta_tool_calls:
@@ -3222,6 +3231,8 @@ class _StreamingCall(StreamingWaitMonitor):
                         # complete instead of silently discarding the action.
                         self.result["partial_tool_names"].append(name)
 
+        if batch is not None:
+            batch.flush()
         if runaway:
             _close_half_read_stream("runaway_stream_close_failed")
             self._log_runaway_cut(runaway)
@@ -3749,6 +3760,11 @@ class _StreamingCall(StreamingWaitMonitor):
 
     def _call_wire(self, stream_attempt_id: int):
         if self.agent.api_mode != "anthropic_messages":
+            if self.agent.api_mode == "chat_completions" and os.environ.get("TALARIA_NATIVE_ROUND") == "on":
+                from agent.chat_completion_ui_batch import ChatDeltaBatch, can_batch_ui
+                if can_batch_ui(self.agent):
+                    with ChatDeltaBatch(self, stream_attempt_id) as batch:
+                        return self._call_chat_completions(stream_attempt_id, batch=batch)
             return self._call_chat_completions(stream_attempt_id)
         # Per-request client so the watchdog aborts its socket, not the shared one.
         request_client = self.clients.set_client(
