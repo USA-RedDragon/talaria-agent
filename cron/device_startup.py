@@ -4,6 +4,7 @@ import json
 import logging
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -27,31 +28,66 @@ def _binding(home: Path, job_id: str) -> dict | None:
     return binding
 
 
-def _probe(job_id: str, binding: dict) -> tuple[set[str], str]:
+@dataclass
+class _FirefoxStartup:
+    deadline: float
+    agent: object
+    attempted: bool = False
+    reason: str = "Firefox extension not connected"
+
+    def start(self, browser, device_id: str, required: set[str]) -> str:
+        if _missing_tools(self.agent, required):
+            return ""
+        remaining = self.deadline - time.monotonic()
+        if not self.attempted and remaining >= 1.0:
+            self.attempted = True
+            timeout = min(browser.START_TIMEOUT_S, remaining)
+            try:
+                browser._core().hub().browser_call(device_id, "start", {}, timeout, start=True, slack=0)
+            except Exception as exc:
+                self.reason = f"Firefox start failed ({type(exc).__name__})"
+        return self.reason
+
+
+def _probe(job: dict, binding: dict, startup: _FirefoxStartup | None = None) -> tuple[set[str], str]:
     try:
-        return _registered_tools(job_id, binding)
+        return _registered_tools(job, binding, startup)
     except Exception as exc:
         return set(), f"device plugin unavailable ({type(exc).__name__})"
 
 
-def _registered_tools(job_id: str, binding: dict) -> tuple[set[str], str]:
+def _registered_tools(job: dict, binding: dict, startup: _FirefoxStartup | None) -> tuple[set[str], str]:
     from tools.registry import registry
 
     browser = sys.modules.get("hermes_device_browser")
     if not browser or not getattr(browser, "device_now", None):
         return set(), "device plugin not yet registered"
-    if browser.choices().job(job_id) != binding:
+    if browser.choices().job(job["id"]) != binding:
         return set(), "device binding changed"
     conn = browser.device_now(binding["device_id"])
     if conn is None:
         return set(), "not connected"
     if conn.user != binding["user"]:
         return set(), "device owner does not match the binding"
-    if "browser" not in conn.capabilities and not binding.get("dir"):
+    toolsets = job.get("enabled_toolsets")
+    if toolsets is not None and "device-browser" not in toolsets:
+        return set(), ""
+    implicit = toolsets is None and binding.get("dir")
+    if implicit:
+        if "browser" not in conn.capabilities:
+            return set(), ""
+        if startup is not None and not _selected(startup.agent, "device-browser"):
+            return set(), ""
+    if "browser" not in conn.capabilities:
         return set(), "browser control not connected"
     required = set(browser.SCHEMAS) | {"browser_allow_site"}
     if not required.issubset(registry.get_tool_names_for_toolset("device-browser")):
         return set(), "browser tools not yet registered"
+    if not implicit and not conn.browser.get("connected"):
+        if not conn.browser.get("can_start"):
+            return set(), "Firefox extension not connected and cannot start"
+        if startup is not None:
+            return required, startup.start(browser, binding["device_id"], required)
     return required, ""
 
 
@@ -75,10 +111,11 @@ def _hub_tools() -> tuple[set[str], str]:
     return registered, ""
 
 
-def ready(home: Path, job_id: str, *, require_hub: bool = False) -> bool:
+def ready(home: Path, job: dict) -> bool:
     try:
-        binding = _binding(home, job_id)
-        return binding is None or (not _probe(job_id, binding)[1] and (not require_hub or not _hub_tools()[1]))
+        binding = _binding(home, job["id"])
+        require_hub = "device-agents" in (job.get("enabled_toolsets") or ())
+        return binding is None or (not _probe(job, binding)[1] and (not require_hub or not _hub_tools()[1]))
     except Exception:
         return False
 
@@ -90,9 +127,9 @@ def _check_cancelled(cancel_event) -> None:
         raise RuntimeError(f"Cron job was stopped: {cancel_reason(cancel_event)}")
 
 
-def wait_for_device(home: Path, job_id: str, cancel_event, timeout: float) -> tuple[dict | None, float]:
+def wait_for_device(home: Path, job: dict, cancel_event, timeout: float) -> tuple[dict | None, float]:
     deadline = time.monotonic() + timeout
-    binding = _binding(home, job_id)
+    binding = _binding(home, job["id"])
     if binding is None:
         return None, deadline
     if "hermes_device_browser" not in sys.modules:
@@ -100,7 +137,7 @@ def wait_for_device(home: Path, job_id: str, cancel_event, timeout: float) -> tu
         start_background_plugin_discovery()
     while True:
         _check_cancelled(cancel_event)
-        _, reason = _probe(job_id, binding)
+        _, reason = _probe(job, binding)
         if not reason:
             return binding, deadline
         remaining = deadline - time.monotonic()
@@ -127,24 +164,29 @@ def _directory_tools(agent) -> set[str]:
     return selected & (TERMINAL_FILE_TOOL_NAMES | {"terminal", "process_manage"})
 
 
-def verify_device(job_id: str, binding: dict | None, agent, *, deadline: float, cancel_event,
-                  require_hub: bool) -> None:
+def _selected(agent, toolset: str) -> bool:
+    return toolset in (agent.enabled_toolsets or ()) and toolset not in (agent.disabled_toolsets or ())
+
+
+def verify_device(job: dict, binding: dict | None, agent, *, deadline: float, cancel_event) -> None:
     if binding is None:
         return
     from tools.mcp_tool_agent import refresh_agent_mcp_tools
     from tools.registry import invalidate_tool_check_fn_cache
 
-    selected = "device-agents" in (agent.enabled_toolsets or ()) and "device-agents" not in (agent.disabled_toolsets or ())
+    require_hub = "device-agents" in (job.get("enabled_toolsets") or ())
+    selected = _selected(agent, "device-agents")
     if require_hub and not selected:
         raise RuntimeError("Cron required device-agents toolset is disabled or excluded. No agent turn started.")
     agents_enabled = getattr(sys.modules.get("hermes_device_agents"), "enabled", None)
     look_for_hub = require_hub or (selected and agents_enabled is not None and agents_enabled())
     next_refresh = time.monotonic()
     refresh_delay = 1.0
+    startup = _FirefoxStartup(deadline, agent)
     directory_tools = _directory_tools(agent) if binding.get("dir") else set()
     while True:
         _check_cancelled(cancel_event)
-        browser, device_reason = _probe(job_id, binding)
+        browser, device_reason = _probe(job, binding, startup)
         if not device_reason:
             device_tools = browser | directory_tools
             hub, hub_reason = _hub_tools() if look_for_hub else (set(), "")
@@ -166,7 +208,7 @@ def verify_device(job_id: str, binding: dict | None, agent, *, deadline: float, 
         if remaining <= 0:
             if device_reason or require_hub:
                 raise _failure(binding, f"startup deadline expired ({device_reason or hub_reason})")
-            logger.warning("Cron %s starting without optional Talaria hub tools: %s", job_id, hub_reason)
+            logger.warning("Cron %s starting without optional Talaria hub tools: %s", job["id"], hub_reason)
             return
         time.sleep(min(0.5, remaining))
 

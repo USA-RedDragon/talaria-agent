@@ -420,7 +420,7 @@ def service_pending(*, probe: Optional[Callable] = None, primary_ready: Optional
         elif state.get("reason") == "device":
             from cron.device_startup import ready
             from cron.scheduler import _get_hermes_home
-            available = ready(_get_hermes_home(), job["id"], require_hub="device-agents" in (job.get("enabled_toolsets") or ()))
+            available = ready(_get_hermes_home(), job)
             verdicts[job["id"]] = "ready" if available else "wait"
         else:
             verdicts[job["id"]] = "ready" if _ready(state, now, probe, primary_ready, cache) else "wait"

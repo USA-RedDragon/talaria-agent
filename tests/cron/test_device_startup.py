@@ -72,7 +72,7 @@ def device(fire, monkeypatch):
 
     names = {"browser_status", "browser_navigate", "browser_eval", "browser_allow_site"}
     browser = SimpleNamespace(
-        SCHEMAS=dict.fromkeys(names), device_now=MagicMock(return_value=None),
+        SCHEMAS=dict.fromkeys(names), START_TIMEOUT_S=90, device_now=MagicMock(return_value=None),
         choices=lambda: SimpleNamespace(job=lambda job_id: fire.binding),
     )
     monkeypatch.setitem(sys.modules, "hermes_device_browser", browser)
@@ -81,12 +81,87 @@ def device(fire, monkeypatch):
     return browser
 
 
+@pytest.mark.parametrize("capabilities", [set(), {"browser"}])
+@pytest.mark.parametrize("explicit", [True, False])
+def test_terminal_job_does_not_require_firefox(fire, device, monkeypatch, capabilities, explicit):
+    from tools.registry import registry
+
+    fire.binding["dir"] = "/fixture"
+    fire.path.write_text(json.dumps({"version": 1, "jobs": {fire.job["id"]: fire.binding}}))
+    agent = fire.construct.return_value
+    agent.enabled_toolsets = ["terminal", "device-agents"]
+    if explicit:
+        fire.job["enabled_toolsets"] = agent.enabled_toolsets
+    agent.disabled_toolsets = []
+    agent.valid_tool_names = {"terminal", "process_manage", "agent_send", "page_publish"}
+    monkeypatch.setitem(sys.modules, "hermes_device_agents", SimpleNamespace(
+        enabled=lambda: True, BUS=SimpleNamespace(connected=lambda: True)))
+    monkeypatch.setattr(registry, "get_tool_names_for_toolset", lambda key: (
+        ["agent_send", "page_publish"] if key == "device-agents" else list(device.SCHEMAS)))
+    device.device_now.return_value = SimpleNamespace(
+        user="owner", capabilities=capabilities, browser={"connected": False, "can_start": True})
+    device._core = MagicMock()
+    monkeypatch.setattr(scheduler, "_DEVICE_WAIT_SECONDS", 0)
+    ok, _, _, error = scheduler.run_job(fire.job)
+    assert ok, error
+    device._core.assert_not_called()
+    fire.turn.assert_called_once()
+
+
+@pytest.mark.parametrize("can_start", [False, True])
+def test_browser_job_waits_for_firefox_before_turn(fire, device, monkeypatch, can_start):
+    from cron import device_startup, jobs, transient_catchup as catchup
+
+    fire.binding["dir"] = "/fixture"
+    fire.path.write_text(json.dumps({"version": 1, "jobs": {fire.job["id"]: fire.binding}}))
+    fire.job["enabled_toolsets"] = ["device-browser"]
+    agent = fire.construct.return_value
+    agent.enabled_toolsets = fire.job["enabled_toolsets"]
+    agent.disabled_toolsets = []
+    status = {"connected": False, "can_start": can_start}
+    device.device_now.return_value = SimpleNamespace(user="owner", capabilities={"browser"}, browser=status)
+    device._core = MagicMock()
+    start = device._core.return_value.hub.return_value.browser_call
+    elapsed = 0.0
+
+    def wait(seconds):
+        nonlocal elapsed
+        fire.turn.assert_not_called()
+        elapsed += seconds
+        if start.called and elapsed >= 1.0:
+            status["connected"] = True
+
+    monkeypatch.setattr(device_startup, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=wait))
+    monkeypatch.setattr(scheduler, "_DEVICE_WAIT_SECONDS", 3.0)
+    ok, _, _, error = scheduler.run_job(fire.job)
+    if can_start:
+        assert ok, error
+        start.assert_called_once_with("pc", "start", {}, 3.0, start=True, slack=0)
+        assert elapsed == 1.0 and status["connected"]
+        fire.turn.assert_called_once()
+    else:
+        assert not ok and "startup deadline expired (Firefox" in error
+        assert elapsed == 3.0
+        fire.turn.assert_not_called()
+        assert fire.job["_transient_failure"]["reason"] == "device"
+        monkeypatch.setattr(jobs, "load_jobs", lambda: [fire.job])
+        monkeypatch.setattr(jobs, "save_jobs", lambda jobs: None)
+        monkeypatch.setattr(catchup, "_check_due", lambda *args: True)
+        fire.job[catchup.STATE_KEY] = {"reason": "device", "scheduled_for": catchup._now().isoformat()}
+        catchup.service_pending()
+        assert not fire.job[catchup.STATE_KEY].get("ready")
+        status["can_start"] = True
+        catchup.service_pending()
+        assert fire.job[catchup.STATE_KEY]["ready"]
+        start.assert_not_called()
+
+
 @pytest.mark.parametrize("absent", ["plugin", "connection", "manifest", "lost_after_snapshot"])
 def test_bound_job_never_starts_degraded(fire, device, monkeypatch, absent):
     if absent == "plugin":
         monkeypatch.delitem(sys.modules, "hermes_device_browser")
     if absent in ("manifest", "lost_after_snapshot"):
-        device.device_now.return_value = SimpleNamespace(user="owner", capabilities={"browser"})
+        device.device_now.return_value = SimpleNamespace(user="owner", capabilities={"browser"}, browser={"connected": True})
     if absent == "manifest":
         fire.construct.return_value.valid_tool_names.remove("browser_eval")
     if absent == "lost_after_snapshot":
@@ -107,7 +182,7 @@ def test_bound_job_never_starts_degraded(fire, device, monkeypatch, absent):
 def test_directory_binding_requires_selected_device_tools(fire, device, monkeypatch, missing):
     fire.binding["dir"] = "/fixture"
     fire.path.write_text(json.dumps({"version": 1, "jobs": {fire.job["id"]: fire.binding}}))
-    device.device_now.return_value = SimpleNamespace(user="owner", capabilities={"browser"})
+    device.device_now.return_value = SimpleNamespace(user="owner", capabilities={"browser"}, browser={"connected": True})
     agent = fire.construct.return_value
     agent.enabled_toolsets = ["device-browser", "terminal", "file"]
     agent.disabled_toolsets = []
@@ -124,7 +199,7 @@ def test_waits_for_target_and_registration_before_snapshot(fire, device, monkeyp
 
     registered = MagicMock(side_effect=[[], list(device.SCHEMAS), list(device.SCHEMAS)])
     monkeypatch.setattr(registry, "get_tool_names_for_toolset", registered)
-    conn = SimpleNamespace(user="owner", capabilities={"browser"})
+    conn = SimpleNamespace(user="owner", capabilities={"browser"}, browser={"connected": True})
     device.device_now.side_effect = [None, conn, conn, conn]
     snapshots = []
 
@@ -159,7 +234,7 @@ def test_device_catchup_checks_required_services_not_provider(fire, device, monk
     probe = MagicMock(return_value=True)
     catchup.service_pending(probe=probe)
     assert not job[catchup.STATE_KEY].get("ready")
-    device.device_now.return_value = SimpleNamespace(user="owner", capabilities={"browser"})
+    device.device_now.return_value = SimpleNamespace(user="owner", capabilities={"browser"}, browser={"connected": True})
     catchup.service_pending(probe=probe)
     assert bool(job[catchup.STATE_KEY].get("ready")) is not explicit_hub
     connected.return_value = True
@@ -173,7 +248,7 @@ def test_browser_behind_tool_search_must_be_in_dispatch_scope(fire, device, monk
     from agent import tool_executor
     from tools.tool_search_catalog import BRIDGE_TOOL_NAMES
 
-    device.device_now.return_value = SimpleNamespace(user="owner", capabilities={"browser"})
+    device.device_now.return_value = SimpleNamespace(user="owner", capabilities={"browser"}, browser={"connected": True})
     fire.construct.return_value.valid_tool_names = set(BRIDGE_TOOL_NAMES)
     names = frozenset(device.SCHEMAS) if deferred else frozenset()
     monkeypatch.setattr(scheduler, "_DEVICE_WAIT_SECONDS", 0)
@@ -222,7 +297,7 @@ def test_cold_hub_verdict_does_not_refuse_the_scheduled_fire(fire, device, monke
         monkeypatch.delitem(sys.modules, "hermes_device_pages", raising=False)
     else:
         monkeypatch.setitem(sys.modules, "hermes_device_pages", SimpleNamespace(SCHEMAS={"page_publish": {}}))
-    device.device_now.return_value = SimpleNamespace(user="owner", capabilities={"browser"})
+    device.device_now.return_value = SimpleNamespace(user="owner", capabilities={"browser"}, browser={"connected": True})
     agent = fire.construct.return_value
     agent.enabled_toolsets = ["device-browser", "device-agents"]
     agent.disabled_toolsets = []
@@ -255,7 +330,7 @@ def test_cold_hub_verdict_does_not_refuse_the_scheduled_fire(fire, device, monke
 def test_hub_outage_respects_job_toolset_selection(fire, device, monkeypatch, caplog, explicit_hub):
     from tools.registry import registry
 
-    device.device_now.return_value = SimpleNamespace(user="owner", capabilities={"browser"})
+    device.device_now.return_value = SimpleNamespace(user="owner", capabilities={"browser"}, browser={"connected": True})
     agents = SimpleNamespace(enabled=lambda: True, BUS=SimpleNamespace(connected=lambda: False))
     monkeypatch.setitem(sys.modules, "hermes_device_agents", agents)
     monkeypatch.setattr(registry, "get_tool_names_for_toolset", lambda key: (
@@ -278,7 +353,7 @@ def test_hub_outage_respects_job_toolset_selection(fire, device, monkeypatch, ca
 
 def test_explicit_hub_toolset_denied_by_policy_never_starts(fire, device):
     fire.job["enabled_toolsets"] = ["device-browser", "device-agents"]
-    device.device_now.return_value = SimpleNamespace(user="owner", capabilities={"browser"})
+    device.device_now.return_value = SimpleNamespace(user="owner", capabilities={"browser"}, browser={"connected": True})
     agent = fire.construct.return_value
     agent.enabled_toolsets = fire.job["enabled_toolsets"]
     agent.disabled_toolsets = ["device-agents"]
@@ -292,7 +367,7 @@ def test_cold_plugin_registration_can_complete_before_the_wait_expires(fire, dev
     from hermes_cli import plugins
 
     monkeypatch.delitem(sys.modules, "hermes_device_browser")
-    device.device_now.return_value = SimpleNamespace(user="owner", capabilities={"browser"})
+    device.device_now.return_value = SimpleNamespace(user="owner", capabilities={"browser"}, browser={"connected": True})
     monkeypatch.setattr(plugins, "start_background_plugin_discovery",
                         lambda: monkeypatch.setitem(sys.modules, "hermes_device_browser", device))
     monkeypatch.setattr(scheduler, "_DEVICE_WAIT_SECONDS", 0.1)
