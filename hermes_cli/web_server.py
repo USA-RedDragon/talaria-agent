@@ -7,6 +7,7 @@ Usage: ``python -m hermes_cli.main web [--port 8080]``.
 """
 
 from contextlib import asynccontextmanager
+from functools import partial
 
 import asyncio
 from collections import deque
@@ -384,7 +385,6 @@ def should_require_dashboard_auth(
     return should_require_auth(host) or public_hosts_engage_gate(trusted_public_hosts)
 
 
-@app.middleware("http")
 async def host_header_middleware(request: Request, call_next):
     """Reject requests whose Host header doesn't match the bound interface (DNS rebinding, GHSA-ppp5-vxwm-4cf7)."""
     # app.state.bound_host is set by start_server() at listen time.
@@ -405,22 +405,17 @@ async def host_header_middleware(request: Request, call_next):
     return await call_next(request)
 
 
-# Imported here, beside the plugin gates that use it, like the other mid-module web_server_*
-# groups. Not an import cycle: web_server_dashboard reaches back into this module only inside
-# functions, so the position is not load-bearing. What is load-bearing is the middleware
-# registration order below (the HTTP gate before the auth middlewares, so it runs after them).
 from hermes_cli.web_server_dashboard import (
     PluginApiWebSocketGate, _plugin_api_name, _plugin_api_request_refused,
 )
 from hermes_cli.web_server_plugin_profiles import forward_secondary_plugin_request, plugin_request_scope
 
 
-@app.middleware("http")
 async def _plugin_api_runtime_gate(request: Request, call_next):
     """Block requests to disabled plugin API routes at request time
     (:func:`_plugin_api_request_refused`).
 
-    Registered BEFORE the auth middlewares (runs AFTER them): an unauthenticated
+    Runs after authentication: an unauthenticated
     caller must get auth's 401, never this 404, or the status code becomes a
     plugin-name oracle.
     """
@@ -449,17 +444,15 @@ async def _plugin_api_runtime_gate(request: Request, call_next):
 app.add_middleware(PluginApiWebSocketGate)
 
 
-@app.middleware("http")
 async def _dashboard_auth_gate(request: Request, call_next):
     """OAuth gate — active only when start_server flags ``auth_required``; pass-through on loopback.
 
-    Registered between host_header and auth_middleware: host check → cookie auth → token auth.
+    Runs after token checks and before the plugin and Host gates.
     """
     from hermes_cli.dashboard_auth.middleware import gated_auth_middleware
     return await gated_auth_middleware(request, call_next)
 
 
-@app.middleware("http")
 async def auth_middleware(request: Request, call_next):
     """Require the session token on all /api/ routes except the public list.
 
@@ -482,9 +475,8 @@ async def auth_middleware(request: Request, call_next):
     return await call_next(request)
 
 
-@app.middleware("http")
 async def _token_auth_seam(request: Request, call_next):
-    """Outermost auth seam: bearer-token auth for opted-in routes (registered LAST = runs FIRST).
+    """Outermost auth seam: bearer-token auth for opted-in routes.
 
     A registered token route is owned here — authenticate, attach the principal
     + ``token_authenticated`` so downstream gates skip enforcement. Non-token
@@ -555,7 +547,6 @@ class DashboardHealth:
 DASHBOARD_HEALTH = DashboardHealth()
 
 
-@app.middleware("http")
 async def _dashboard_health_middleware(request: Request, call_next):
     """Outermost non-CORS middleware: count unhandled exceptions and 5xx; re-raises, never alters."""
     try:
@@ -583,15 +574,15 @@ class _LocalOriginCORSMiddleware(CORSMiddleware):
         return _is_trusted_local_origin(origin)
 
 
-# CORS: the trusted loopback origins only (web_server_boundary.is_trusted_local_origin, the same
-# rule the WebSocket Origin gate applies). allow_origins=["*"] on 0.0.0.0 would let any website
-# read/modify config and secrets; any local port would let a page on another port read
-# index.html's session token.
-#
-# Registered AFTER all ``@app.middleware("http")`` decorators so it is the
-# *outermost* middleware (Starlette's onion: last-added runs first).
-# Without this, an OPTIONS preflight from a cross-origin SPA hits the auth
-# middlewares before CORS can answer, producing 401 instead of 204 + headers.
+@app.middleware("http")
+async def _dashboard_http(request: Request, call_next):
+    """Share one Starlette request and response stream across the ordered dashboard gates."""
+    for gate in (host_header_middleware, _plugin_api_runtime_gate, _dashboard_auth_gate,
+                 auth_middleware, _token_auth_seam):
+        call_next = partial(gate, call_next=call_next)
+    return await _dashboard_health_middleware(request, call_next)
+
+
 app.add_middleware(_LocalOriginCORSMiddleware, allow_methods=["*"], allow_headers=["*"])
 
 

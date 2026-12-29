@@ -716,6 +716,7 @@ tests/hermes_cli/test_cron_parser_builder.py
 tests/hermes_cli/test_cron_run_list_cost.py
 tests/hermes_cli/test_dashboard_admin_endpoints.py
 tests/hermes_cli/test_dashboard_apply_to_live_chats.py
+tests/hermes_cli/test_dashboard_auth_body_limit.py
 tests/hermes_cli/test_dashboard_managed_read_only.py
 tests/hermes_cli/test_dashboard_oauth_endpoints_server_gate.py
 tests/hermes_cli/test_data_uninstall.py

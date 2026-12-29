@@ -102,3 +102,21 @@ async def test_non_public_path_rejected_without_reading_body(app: FastAPI) -> No
     assert messages[0]["status"] == 401
     assert reads == 0
     assert app.state.calls == 0
+
+@pytest.mark.asyncio
+async def test_dashboard_shares_one_http_stream_bridge(app, monkeypatch):
+    from starlette.middleware.base import BaseHTTPMiddleware
+
+    bridges = []
+    original = BaseHTTPMiddleware.__call__
+
+    async def observe(self, scope, receive, send):
+        bridges.append(self)
+        await original(self, scope, receive, send)
+
+    monkeypatch.setattr(BaseHTTPMiddleware, "__call__", observe)
+    messages, reads = await _request(app, "/auth/password-login", [b'{"k":', b'"v"}'], [])
+    assert messages[0]["status"] == 200
+    assert b"".join(message["body"] for message in messages[1:]) == b'{"k":"v"}'
+    assert reads == 2
+    assert len(bridges) == 1
