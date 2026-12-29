@@ -1,6 +1,7 @@
 """Fold ordinary Responses deltas without looking ahead into a blocking read."""
 
 import json
+import os
 import re
 import ssl
 import threading
@@ -74,7 +75,7 @@ _PADDING_FIELD = re.compile(r'"obfuscation"\s*:\s*"')
 _UINT = re.compile(r"0|[1-9][0-9]{0,18}")
 
 
-def _layout(frame):
+def _layout(frame, *, optional_sequence=False):
     """Freeze the exact envelope of a validated record except for unambiguous scalar slots."""
     text = frame.decode("utf-8")
     start = _DATA_PREFIX.match(frame).end()
@@ -89,13 +90,15 @@ def _layout(frame):
         "\\" in text
         or text.count("{", start) != 1
         or text.count('"delta"', start) != 1
-        or text.count('"sequence_number"', start) != 1
+        or text.count('"sequence_number"', start) > 1
     ):
         return None
     seq = _SEQUENCE_FIELD.search(text, start)
-    if not seq:
+    slots = [(left, right, "delta")]
+    if seq:
+        slots.append((seq.start(1), seq.end(), "sequence"))
+    elif not optional_sequence:
         return None
-    slots = [(left, right, "delta"), (seq.start(1), seq.end(), "sequence")]
     padding = _PADDING_FIELD.search(text, start)
     if padding and text.count('"obfuscation"', start) == 1:
         slots.append((padding.end(), text.index('"', padding.end()) + 1, "padding"))
@@ -231,6 +234,58 @@ class _TLSStream(SyncStream):
         return data
 
 
+class _ReadTick:
+    """Allow one fenced delivery only while the owner is in a blocking pull."""
+
+    def __init__(self, batch):
+        from agent.lane_events import schedule
+
+        self.batch = batch
+        self.lock = threading.Lock()
+        self.reading = self.expired = False
+        self.error = None
+        self.tls = getattr(batch.agent, "_stream_writer_tls", None)
+        self.token = getattr(self.tls, "token", None)
+        delay = max(0, batch.deadline - time.monotonic())
+        self.handle = schedule(self.deliver, delay, kind="provider_activity")
+
+    def deliver(self):
+        with self.lock:
+            self.expired = True
+            if not self.reading:
+                return False
+            previous = getattr(self.tls, "token", None)
+            try:
+                if self.token is not None:
+                    self.tls.token = self.token
+                if self.batch.flush():
+                    self.error = _StopRead()
+            except BaseException as exc:
+                self.error = exc
+            finally:
+                if self.token is not None:
+                    if previous is None:
+                        del self.tls.token
+                    else:
+                        self.tls.token = previous
+        return False
+
+    def pull(self, iterator):
+        with self.lock:
+            if self.expired or time.monotonic() >= self.batch.deadline:
+                if self.batch.flush() or self.batch.interrupted():
+                    raise _StopRead
+            else:
+                self.reading = True
+        try:
+            return next(iterator)
+        finally:
+            with self.lock:
+                self.reading = False
+                if self.error is not None:
+                    raise self.error
+
+
 class DeltaBatch:
     """A request-local SDK decoder for the unmanaged, synchronous stream only.
 
@@ -241,6 +296,8 @@ class DeltaBatch:
     """
 
     def __init__(self, decoder, agent=None, interrupted=None, response=None):
+        self.compact = os.environ.get("TALARIA_NATIVE_ROUND") == "on"
+        self.template = None
         self.agent = agent
         self.interrupted = interrupted
         extensions = getattr(response, "extensions", {})
@@ -251,6 +308,8 @@ class DeltaBatch:
             and extensions.get("http_version") == b"HTTP/1.1"
             else None
         )
+        self.timed = self.compact and self.network is None and interrupted is not None
+        self.tick = None
         self.blocked = 0
         self.decoder = decoder
         self.consume = None
@@ -275,6 +334,9 @@ class DeltaBatch:
     def flush(self):
         if self.pending is None:
             return False
+        if self.tick is not None:
+            self.tick.handle.cancel()
+            self.tick = None
         event, self.pending = self.pending, None
         event["delta"] = "".join(self.parts)
         self.parts.clear()
@@ -304,7 +366,11 @@ class DeltaBatch:
         if self.pending is None:
             self.pending, self.deadline = event, now + 0.075
             if self.layout is None and frame is not None:
-                self.layout = _layout(frame)
+                self.layout = _layout(frame, optional_sequence=self.compact)
+                if self.compact and self.layout:
+                    self.template = {k: event[k] for k in (
+                        "type", "item_id", "output_index", "content_index", "summary_index"
+                    ) if k in event}
         self.parts.append(event["delta"])
         return False
 
@@ -321,7 +387,17 @@ class DeltaBatch:
             if self.network is not None:
                 self.network.reader.batch = self
             try:
-                chunk = next(iterator)
+                if self.timed and self.pending is not None:
+                    if self.tick is None:
+                        try:
+                            self.tick = _ReadTick(self)
+                        except (RuntimeError, OSError):
+                            self.timed = False
+                            if self.flush() or self.interrupted():
+                                return
+                    chunk = self.tick.pull(iterator) if self.tick is not None else next(iterator)
+                else:
+                    chunk = next(iterator)
             except StopIteration:
                 break
             except _StopRead:
@@ -333,7 +409,13 @@ class DeltaBatch:
                 if self.network is not None:
                     del self.network.reader.batch
             chunk = tail + chunk
-            if b"\r" in chunk or self.consume is None or len(chunk) > 262144:
+            fallback = self.consume is None or len(chunk) > 262144
+            if not fallback and b"\r" in chunk:
+                if self.compact and chunk.count(b"\r") == chunk.count(b"\r\n") + chunk.endswith(b"\r"):
+                    chunk = chunk.replace(b"\r\n", b"\n")
+                else:
+                    fallback = True
+            if fallback:
                 if self.flush():
                     return
                 yield from self.decoder.iter_bytes(chain((chunk,), iterator))
@@ -342,19 +424,23 @@ class DeltaBatch:
             tail = frames.pop()
             for i, frame in enumerate(frames):
                 if (
-                    self.pending is not None
+                    (self.pending is not None or self.compact)
                     and self.layout
+                    and self.key is not None
                     and self.consume is not None
                 ):
                     part = _continuation(frame, self.layout)
                     if (
                         part
                         and len(self.parts) < 128
-                        and time.monotonic() < self.deadline
+                        and (self.pending is None or time.monotonic() < self.deadline)
                     ):
                         if self.interrupted is not None and self.interrupted():
                             self.flush()
                             return
+                        if self.pending is None:
+                            self.pending = self.template.copy()
+                            self.deadline = time.monotonic() + 0.075
                         self.parts.append(part)
                         continue
                 event = _delta(frame) if self.consume is not None else None
@@ -379,7 +465,7 @@ class DeltaBatch:
                     yield from self.decoder.iter_bytes(chain((rest,), iterator))
                     return
                 yield from self.decoder.iter_bytes(iter((frame + b"\n\n",)))
-            if self.network is None and self.flush():
+            if self.network is None and not self.timed and self.flush():
                 return
         if self.flush():
             return

@@ -951,7 +951,8 @@ class _CodexResponseAssembler:
     saw_answer_item_added = False
 
     def __init__(self, *, model, on_text_delta, on_reasoning_delta, on_commentary_message, on_first_delta,
-                 on_commentary_delta=None):
+                 on_commentary_delta=None, compact=False):
+        self.compact = compact
         self.on_commentary_delta = on_commentary_delta
         self.model, self.on_text_delta, self.on_reasoning_delta = model, on_text_delta, on_reasoning_delta
         self.on_commentary_message, self.on_first_delta = on_commentary_message, on_first_delta
@@ -1048,11 +1049,18 @@ class _CodexResponseAssembler:
         if pending is None:
             return  # the item itself lands on output_item.done
         if "delta" in event_type:
-            pending["arguments"] += _event_field(event, "delta", "") or ""
+            part = _event_field(event, "delta", "") or ""
+            if self.compact and isinstance(part, str):
+                if "parts" not in pending:
+                    pending["parts"] = [pending["arguments"]]
+                pending["parts"].append(part)
+            else:
+                pending["arguments"] += part
         elif event_type.endswith("function_call_arguments.done"):
             # Authoritative for the accumulated string; an explicit "" (zero-arg call) counts, only a
             # missing field keeps the streamed deltas.
             if (done_args := _event_field(event, "arguments", None)) is not None:
+                pending.pop("parts", None)
                 pending["arguments"] = str(done_args)
 
     def _on_reasoning_delta(self, event: Any, event_type: str) -> None:
@@ -1157,12 +1165,13 @@ class _CodexResponseAssembler:
         indexed = list(zip(self.output_indexes, self.output_sequences, self.output_items))
         for pending in self.pending_function_calls.values():
             item = pending["item"]
+            arguments = "".join(pending["parts"]) if "parts" in pending else pending["arguments"]
             indexed.append((pending.get("output_index"), pending["sequence"], SimpleNamespace(
                 type="function_call", id=_event_field(item, "id", None), call_id=_event_field(item, "call_id", None),
                 name=_event_field(item, "name", None), status="completed",
                 # Empty/whitespace arguments become "{}" so zero-delta calls stay executable; malformed
                 # non-empty JSON passes through untouched.
-                arguments=(pending["arguments"] or "").strip() or "{}",
+                arguments=arguments.strip() or "{}",
             )))
         # output_index is optional: protocol order only when every entry has one, else wire order.
         if all(entry[0] is not None for entry in indexed):
@@ -1217,7 +1226,8 @@ def _consume_codex_event_stream(
     must not become a partial final response."""
     assembler = _CodexResponseAssembler(model=model, on_text_delta=on_text_delta, on_reasoning_delta=on_reasoning_delta,
                                         on_commentary_message=on_commentary_message, on_first_delta=on_first_delta,
-                                        on_commentary_delta=on_commentary_delta)
+                                        on_commentary_delta=on_commentary_delta,
+                                        compact=getattr(batch, "compact", False) is True)
     stage = phase_cpu.stage if measure_dispatch else None
 
     def consume(event, *, buffered=False):
@@ -1359,7 +1369,10 @@ def _batch_codex_stream(agent, events, interrupted):
     """Relay interceptors must still see every typed provider event."""
     from agent.relay_llm import ManagedLlmStream
 
-    if getattr(agent, "provider", None) != "openai-codex" or type(events) is not ManagedLlmStream:
+    provider = getattr(agent, "provider", None)
+    if provider != "openai-codex" and not (provider == "openai" and os.environ.get("TALARIA_NATIVE_ROUND") == "on"):
+        return None
+    if type(events) is not ManagedLlmStream:
         return None
     raw = events._raw_stream_resource
     if raw is None or events._loop is not None or not hasattr(raw, "_codex_delta_builder"):
