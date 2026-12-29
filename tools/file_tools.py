@@ -233,10 +233,13 @@ def _filter_read_blocked_search_results(result, task_id: str = "default") -> int
     return cwd-relative paths; the process cwd can differ).
     """
     omitted = 0
+    blocked: dict[str, bool] = {}
 
     def _allowed(path: str) -> bool:
         nonlocal omitted
-        if get_read_block_error(_resolved_match_path(path, task_id)):
+        if path not in blocked:
+            blocked[path] = bool(get_read_block_error(_resolved_match_path(path, task_id)))
+        if blocked[path]:
             omitted += 1
             return False
         return True

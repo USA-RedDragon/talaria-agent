@@ -297,3 +297,32 @@ def test_windows_local_root_spellings_share_one_normalized_key():
     msys = _normalized_filename_search_root(env, "/c/Repo", "C:/ignored")
 
     assert native == msys
+
+
+def test_filter_checks_each_path_once_per_result(monkeypatch, tmp_path):
+    from tools import file_tools
+
+    allowed = tmp_path / "code.py"
+    blocked = tmp_path / ".env"
+    alias = tmp_path / "link"
+    alias.symlink_to(allowed)
+    checked = []
+    check = file_tools.get_read_block_error
+
+    def observe(path):
+        checked.append(path)
+        return check(path)
+
+    monkeypatch.setattr(file_tools, "get_read_block_error", observe)
+    rows = [types.SimpleNamespace(path=str(path)) for path in (alias, blocked, alias, blocked)]
+    result = SearchResult(matches=rows.copy(), files=[str(alias)], counts={str(blocked): 2})
+    assert file_tools._filter_read_blocked_search_results(result) == 3
+    assert result.matches == rows[::2]
+    assert result.files == [str(alias)]
+    assert result.counts == {}
+    assert len(checked) == 2
+    alias.unlink()
+    alias.symlink_to(blocked)
+    assert file_tools._filter_read_blocked_search_results(result) == 3
+    assert not result.matches and not result.files
+    assert len(checked) == 3
