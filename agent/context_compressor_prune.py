@@ -114,10 +114,10 @@ def _prune_budget(messages, cache):
             else:
                 unchanged = False
                 saved = snapshot(row)
-                retained = _retained_size(saved) + 128
+                retained = _retained_size(saved) + (1536 if saved.get("role") == "tool" else 128)
                 if size + retained > _PRUNE_CACHE_BYTES:
                     break
-                entry = saved, estimate(saved), retained
+                entry = saved, estimate(saved), retained, {} if saved.get("role") == "tool" else None
         except (TypeError, RecursionError):
             break
         size += entry[2]
@@ -129,6 +129,15 @@ def _prune_budget(messages, cache):
         cache.pop("empty_prune", None)
     cache["prune_budget"] = cost, entries
     return total + sum(map(estimate, messages[len(entries):]))
+
+
+def _projected_budget(messages, entries, estimate):
+    from agent.codex_round import matches
+
+    return sum(
+        entries[i][1] if i < len(entries) and matches(entries[i][0], row) else estimate(row)
+        for i, row in enumerate(messages)
+    )
 
 
 class ProactivePruneMixin:
@@ -189,7 +198,7 @@ class ProactivePruneMixin:
         _estimate_msg_budget_tokens = _cc()._estimate_msg_budget_tokens
         protect_active = (
             type(turn_start) is int and 0 <= turn_start < len(messages)
-            and os.environ.get("TALARIA_NATIVE_ROUND") == "on"
+            and os.environ.get("TALARIA_NATIVE_ROUND", "on") == "on"
             and type(self) is _cc().ContextCompressor
             and isinstance(messages[turn_start], dict) and messages[turn_start].get("role") == "user"
         )
@@ -230,9 +239,10 @@ class ProactivePruneMixin:
             return messages, 0
         project = self._prune_old_tool_results
         bounded = protect_active and getattr(project, "__func__", None) is _cc().ContextCompressor._prune_old_tool_results
+        entries = round_cache["prune_budget"][1] if bounded and type(round_cache) is dict else ()
         pruned_msgs, pruned_count = project(
             messages, protect_tail_count=protect_tail, protect_tail_tokens=None, min_prune_chars=self.proactive_prune_min_result_chars,
-            keep_skills=keep_skills, **({"protect_text_from": turn_start} if bounded else {}),
+            keep_skills=keep_skills, **({"protect_text_from": turn_start, "budget_entries": entries} if bounded else {}),
         )
         kept = _keep_running_turn(messages, pruned_msgs, turn_start)
         if kept is None:
@@ -251,7 +261,7 @@ class ProactivePruneMixin:
         # The warm gate lowers the cold one only when the warm prune is on (it is off by default).
         cold_gate = min(gate, _COLD_CACHE_MIN_RECLAIM_TOKENS) if self.proactive_prune_tokens > 0 else _COLD_CACHE_MIN_RECLAIM_TOKENS
         min_reclaim = cold_gate if cold_cache else max(cold_gate, gate - self._proactive_prune_cold_credit)
-        if before - sum(_estimate_msg_budget_tokens(m) for m in pruned_msgs) < min_reclaim:
+        if before - _projected_budget(pruned_msgs, entries, _estimate_msg_budget_tokens) < min_reclaim:
             self._warn_reclamation_no_op("prune:reclaim_below_minimum", current_tokens, before=before)
             return messages, 0
         # No information loss: every shortened result's original goes to disk first and its stub names the
@@ -261,7 +271,7 @@ class ProactivePruneMixin:
         pruned_msgs, archives, unarchived = archive_pruned_originals(messages, pruned_msgs, session_id)
         pruned_msgs = with_pruned_row_skill_safety_rule(messages, pruned_msgs)
         pruned_count -= unarchived
-        after = sum(_estimate_msg_budget_tokens(m) for m in pruned_msgs)
+        after = _projected_budget(pruned_msgs, entries, _estimate_msg_budget_tokens)
         reclaimed = max(0, before - after)
         if not pruned_count or reclaimed < min_reclaim:
             discard_archives(archives)

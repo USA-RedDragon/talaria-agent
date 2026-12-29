@@ -3084,7 +3084,7 @@ class ContextCompressor(
         return min(boundary, len(result) - min_protect)
 
     @staticmethod
-    def _dedupe_tool_results(result: list[dict[str, Any]]) -> int:
+    def _dedupe_tool_results(result: list[dict[str, Any]], budget_entries=()) -> int:
         """Pass 1: keep the newest copy of identical tool results, back-reference older ones."""
         pruned = 0
         content_hashes: set = set()
@@ -3094,7 +3094,12 @@ class ContextCompressor(
             # Non-string/multimodal-envelope shapes can't be hashed by text.
             if msg.get("role") != "tool" or not isinstance(content, str) or len(content) < _PRUNE_MIN_CHARS:
                 continue
-            h = hashlib.md5(content.encode("utf-8", errors="replace")).hexdigest()[:12]
+            memo = budget_entries[i][3] if i < len(budget_entries) else None
+            h = memo.get("digest") if memo is not None else None
+            if h is None:
+                h = hashlib.md5(content.encode("utf-8", errors="replace")).hexdigest()[:12]
+                if memo is not None:
+                    memo["digest"] = h
             if h in content_hashes:
                 result[i] = {**msg, "content": "[Duplicate tool output — same content as a more recent call]"}
                 pruned += 1
@@ -3104,7 +3109,7 @@ class ContextCompressor(
     @staticmethod
     def _demote_tool_result_at(
         result: list[dict[str, Any]], idx: int, call_id_to_tool: dict[str, tuple[str, str]],
-        min_prune_chars: int, protected_skills: Optional[set[str]] = None,
+        min_prune_chars: int, protected_skills: Optional[set[str]] = None, memo=None,
     ) -> bool:
         """Replace the tool result at ``idx`` with a 1-line summary; True if modified.
         ``protected_skills`` (lower-cased) spares matching skill_view bodies; None (pressure pass) overrides the guard."""
@@ -3129,7 +3134,18 @@ class ContextCompressor(
             _skill = _json_dict(tool_args).get("name", "")
             if isinstance(_skill, str) and _skill.lower() in protected_skills:
                 return False
-        result[idx] = {**msg, "content": _summarize_tool_result(tool_name, tool_args, content)}
+        cached = memo.get("summary") if memo is not None else None
+        plain = type(tool_name) is str and type(tool_args) is str
+        if plain and cached and cached[:2] == (tool_name, tool_args):
+            summary = cached[2]
+        else:
+            summary = _summarize_tool_result(tool_name, tool_args, content)
+            if memo is not None and plain and type(summary) is str:
+                from sys import getsizeof
+
+                if sum(map(getsizeof, (tool_name, tool_args, summary))) <= 1024:
+                    memo["summary"] = tool_name, tool_args, summary
+        result[idx] = {**msg, "content": summary}
         return True
 
     def _tail_soft_ceiling(self, token_budget: int) -> int:
@@ -3206,7 +3222,7 @@ class ContextCompressor(
     def _prune_old_tool_results(
         self, messages: list[dict[str, Any]], protect_tail_count: int,
         protect_tail_tokens: int | None = None, min_prune_chars: int = _PRUNE_MIN_CHARS,
-        keep_skills: frozenset[str] = frozenset(), *, protect_text_from: int | None = None,
+        keep_skills: frozenset[str] = frozenset(), *, protect_text_from: int | None = None, budget_entries=(),
     ) -> tuple[list[dict[str, Any]], int]:
         """Project old tool-result bodies to bounded summaries without rewriting tool-call arguments.
         Returns ``(messages, count)``; token budget (when given) takes priority over the
@@ -3223,7 +3239,8 @@ class ContextCompressor(
         # is not room the round can keep) — the #61932 single-200KB-read case, which must still give way.
         spared = self._spared_pending_tool_round(result)
         prune_boundary = min(prune_boundary, spared.start) if spared else prune_boundary
-        pruned = self._dedupe_tool_results(result)
+        pruned = (self._dedupe_tool_results(result, budget_entries) if budget_entries
+                  else self._dedupe_tool_results(result))
         # Just-loaded / tail-referenced skills keep full skill_view bodies through the ordinary passes.
         # Without this, a skill loaded moments before a compaction can be demoted to metadata while the
         # model still believes its instructions are in context. See #32106.
@@ -3232,7 +3249,12 @@ class ContextCompressor(
         # records and are never rewritten; summary input is bounded separately by
         # _render_tool_call_for_summary().
         pruned += sum(
-            self._demote_tool_result_at(result, i, call_id_to_tool, min_prune_chars, protected_skills)
+            self._demote_tool_result_at(
+                result, i, call_id_to_tool, min_prune_chars, protected_skills,
+                budget_entries[i][3],
+            ) if i < len(budget_entries) else self._demote_tool_result_at(
+                result, i, call_id_to_tool, min_prune_chars, protected_skills,
+            )
             for i in range(max(0, prune_boundary))
             if protect_text_from is None or i < protect_text_from or not isinstance(result[i].get("content"), str)
         )
