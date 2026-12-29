@@ -61,7 +61,7 @@ from types import MappingProxyType
 from typing import Any, Callable, Iterable, Optional
 
 from agent.phase_cpu import phase_function
-from tools.created_paths import cold_rows as cold, packed
+from tools.created_paths import cold_rows as cold, listing_cache, packed
 from tools.created_paths.base_store import decode_record, replace_base, sync_parent, unpack_covered
 from tools.created_paths.cache_paths import (
     absolute_path, backend_cache_env, cache_roots, cached_trace as _cached_trace, command_cache_roots,
@@ -580,9 +580,47 @@ def load_names(key: str) -> dict:
             "inner": _clone_json(data.get("inner") or {})}
 
 
+_LISTINGS: dict[str, tuple] = {}
+
+
+def listing_generation(key: str):
+    path = _file(key)
+    gate = _read_gate(path)
+    if not gate.acquire(blocking=False):
+        return None
+    try:
+        return listing_cache.generation(path, _journal(path))
+    finally:
+        gate.release()
+
+
 def load_listing(key: str):
     """Immutable live rows and task names, without the covered deletion records."""
-    return _ledger(key).listing
+    with _LOADED_LOCK:
+        loaded = key in _LOADED
+    if loaded or not key:
+        return _ledger(key).listing
+    path = _file(key)
+    with _read_gate(path):
+        if key in _LOADED:
+            return _ledger(key).listing
+        stamp = listing_generation(key)
+        if not listing_cache.eligible(stamp):
+            return _ledger(key).listing
+        previous = _LISTINGS.get(key)
+        if previous and previous[0] == stamp:
+            return previous[1]
+        mounts = _pseudo_mounts(_mount_table())[0]
+        saved = listing_cache.read(path, key, stamp, mounts)
+        if saved is not None and stamp == listing_generation(key):
+            listing = _freeze(saved)
+            _LISTINGS[key] = stamp, listing
+            return listing
+        ledger = _ledger(key)
+        listing = ledger.listing
+        if ledger.stamp and stamp == listing_generation(key) and mounts == _pseudo_mounts(_mount_table())[0]:
+            listing_cache.write(path, key, stamp, mounts, listing)
+        return listing
 
 
 def _snapshot(key: str) -> dict:
@@ -651,6 +689,7 @@ def _read_snapshot(key: str, path: Path, empty: dict, load_base: Optional[Callab
     if not roots_only or (hit is not None and hit.stamp is not None and hit.stamp[0][4] == base[4]):
         with _LOADED_LOCK:
             _LOADED[key] = ledger
+            _LISTINGS.pop(key, None)
     return ledger
 
 
@@ -1270,7 +1309,33 @@ def compact(key: str, *, only_if_due: bool = False, legacy: bool = False) -> Non
             token = _write_base(key, ledger.data, entries, fd, legacy=True)
         else:
             token = _write_base(key, ledger.data, entries, fd)
-        _publish_base(key, ledger.data, token, fd, ix)
+        published = _publish_base(key, ledger.data, token, fd, ix)
+        if not only_if_due and not legacy and not published.packed_counts:
+            _save_fold_listing(key, path, published)
+
+
+def _save_fold_listing(key, path, ledger):
+    """Only reuse a fold whose live roots survive legacy restore without regrouping."""
+    stamp = listing_generation(key)
+    if not listing_cache.eligible(stamp) or not stamp[2] or stamp[2][1]:
+        return
+    table = _mount_table()
+    live = []
+    for row in cold.stored(ledger.data["entries"]):
+        if not isinstance(row, dict):
+            continue
+        if row.get("covered") and not (row.get("exists", True) and row.get("exact") is True):
+            return
+        if row.get("exists", True):
+            p = row.get("path")
+            if not _valid_path(p) or p != posixpath.normpath(p) or len(live) >= 100_000:
+                return
+            live.append({k: v for k, v in row.items() if k != "covered"})
+    data = {**ledger.data, "entries": [row.copy() for row in live]}
+    restored = _restore_base("", data, lambda: table)
+    if restored["entries"] == live:
+        listing = {"names": ledger.data["names"], "entries": _uncovered(live)[0]}
+        listing_cache.write(path, key, stamp, _pseudo_mounts(table)[0], listing)
 
 
 def _valid_path(path: Any) -> bool:
