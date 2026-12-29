@@ -179,6 +179,7 @@ async def test_shadow_distinguishes_membership_policy_revision_and_uncertainty(t
     assert data['revision_views']['window'] == {
         'comparisons': 5, 'matches': 1,
         'mismatches': {'membership': 1, 'revision_race': 1, 'policy_redaction': 1, 'fallback_uncertain': 1},
+        'uncertain': {'trial_failed': 1},
         'skipped': {},
     }
 
@@ -269,3 +270,185 @@ async def test_off_keeps_legacy_bytes_and_publishes_no_view_metrics(tmp_path, mo
             assert snapshot().get(name) == before.get(name)
             assert name not in data['window']
         assert 'revision_views' not in data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['shadow', 'on'])
+async def test_restart_deep_page_proof_survives_eviction(tmp_path, monkeypatch, reporting_owner, mode):
+    from gateway import turn_carry
+    from gateway.session_authority import initialize_session_authority
+
+    async with viewer(tmp_path, monkeypatch, 'off') as (store, conn, ws):
+        runner = conn.authority.runner
+        expected = await send(conn, ws, 1, limit=20000)
+        turn_carry._carry_listing_verdicts(runner)
+        conn.authority.retired = True
+        await conn.close()
+        successor = await initialize_session_authority(runner, profile_id=str(tmp_path), instance_id='next')
+        monkeypatch.setenv('TALARIA_REVISION_VIEWS', mode)
+        peer = AuthorityConnection(successor, ws, {**conn._identity, 'instance_id': 'next'})
+        try:
+            monkeypatch.setattr(peer.revision_views.cache, 'byte_limit', 128)
+            start = publication()
+            assert await send(peer, ws, 1, limit=20000) == expected
+            assert not peer.revision_views.cache._held
+            assert peer.revision_views.cache._size == 0
+            _, data = _report(tmp_path, start)
+            window = data['revision_views']['window']
+            if mode == 'shadow':
+                assert window == {'matches': 1, 'comparisons': 1, 'mismatches': {}, 'skipped': {}}
+            else:
+                assert window == {'served_fresh': 1, 'served_hits': 0, 'fallbacks': {}, 'skipped': {}}
+                pending = await prepare(peer, ws, 1, limit=20000)
+                store.persistence.sessions.set_title('chat0001', 'new title')
+                assert await ws.write_async(pending)
+                assert 'new title' in ws.ws.sent[-1]
+        finally:
+            await peer.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['shadow', 'on'])
+async def test_successor_picker_during_writer_seed(tmp_path, monkeypatch, reporting_owner, mode):
+    from gateway import turn_carry
+    from gateway.session_authority import initialize_session_authority
+    from tests.fixtures.storage_holder import raw_holder
+
+    async with viewer(tmp_path, monkeypatch, 'off') as (store, conn, ws):
+        runner = conn.authority.runner
+        resumed = await conn.dispatch({'id': 0, 'method': 'session.resume', 'params': {'session_id': 'chat0001'}})
+        assert 'result' in resumed
+        await send(conn, ws, 1)
+        turn_carry._carry_listing_verdicts(runner)
+        conn.authority.retired = True
+        await conn.close()
+        successor = await initialize_session_authority(runner, profile_id=str(tmp_path), instance_id='next')
+        identity = {**conn._identity, 'instance_id': 'next'}
+        control = AuthorityConnection(successor, ws, identity)
+        monkeypatch.setenv('TALARIA_REVISION_VIEWS', mode)
+        peer = AuthorityConnection(successor, ws, identity)
+        holder = raw_holder(store.persistence)
+        busy, release, committed = threading.Event(), threading.Event(), threading.Event()
+        stamp = store.persistence.sessions.picker_view_stamp
+        generation = holder.read_generation
+        refused = []
+
+        def seed(db):
+            db.execute("INSERT INTO state_meta(key, value) VALUES ('fixture.seed', '1')")
+            busy.set()
+            assert release.wait(5)
+
+        def write():
+            holder._execute_write(seed)
+            committed.set()
+
+        def sample(*args, **kwargs):
+            value = generation(*args, **kwargs)
+            if busy.is_set() and not release.is_set():
+                refused.append(not isinstance(value, tuple))
+                release.set()
+                assert committed.wait(5)
+            return value
+
+        def overlap():
+            if not busy.is_set():
+                thread.start()
+                assert busy.wait(5)
+            return stamp()
+
+        thread = threading.Thread(target=write)
+        try:
+            expected = await send(control, ws, 1)
+            monkeypatch.setattr(holder, 'read_generation', sample)
+            monkeypatch.setattr(store.persistence.sessions, 'picker_view_stamp', overlap)
+            start = publication()
+            assert await send(peer, ws, 1) == expected
+            assert refused == [True]
+            _, data = _report(tmp_path, start)
+            window = data['revision_views']['window']
+            if mode == 'shadow':
+                assert window == {'matches': 1, 'comparisons': 1, 'mismatches': {}, 'skipped': {}}
+            else:
+                assert window == {'served_fresh': 1, 'served_hits': 0, 'fallbacks': {}, 'skipped': {}}
+        finally:
+            release.set()
+            if thread.ident is not None:
+                thread.join(5)
+            await peer.close()
+            await control.close()
+
+
+@pytest.mark.asyncio
+async def test_shadow_renders_from_stamped_generation_during_new_write(tmp_path, monkeypatch, reporting_owner):
+    from tests.fixtures.storage_holder import raw_holder
+
+    async with viewer(tmp_path, monkeypatch, 'shadow') as (store, conn, ws):
+        holder = raw_holder(store.persistence)
+        expected = await send(conn, ws, 1)
+        conn.revision_views.cache.clear()
+        original = conn.revision_views.scope
+        busy, release = threading.Event(), threading.Event()
+
+        def seed(db):
+            db.execute("INSERT INTO state_meta(key, value) VALUES ('fixture.seed', '1')")
+            busy.set()
+            assert release.wait(5)
+
+        def after_proof(*args):
+            scope = original(*args)
+            assert scope is not None
+            writer.start()
+            assert busy.wait(5)
+            return scope
+
+        writer = threading.Thread(target=holder._execute_write, args=(seed,))
+        monkeypatch.setattr(conn.revision_views, 'scope', after_proof)
+        start = publication()
+        try:
+            assert await asyncio.wait_for(send(conn, ws, 1), 3) == expected
+        finally:
+            release.set()
+            writer.join(5)
+        _, data = _report(tmp_path, start)
+        assert data['revision_views']['window'] == {'matches': 1, 'comparisons': 1, 'mismatches': {}, 'skipped': {}}
+
+
+@pytest.mark.asyncio
+async def test_unproven_bytes_never_count_as_matches(tmp_path, monkeypatch, reporting_owner):
+    async with viewer(tmp_path, monkeypatch, 'shadow') as (_, conn, ws):
+        expected = await send(conn, ws, 1)
+        start = publication()
+        monkeypatch.setattr(conn.revision_views, 'scope', lambda *_: None)
+        assert await send(conn, ws, 1) == expected
+        original = session_listing.stored_picker_sessions
+
+        def different(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if kwargs.get('view') is not None:
+                result['sessions'].pop()
+            return result
+
+        monkeypatch.setattr(session_listing, 'stored_picker_sessions', different)
+        assert await send(conn, ws, 1) == expected
+        _, data = _report(tmp_path, start)
+        assert data['revision_views']['window'] == {
+            'matches': 0, 'comparisons': 2, 'mismatches': {'fallback_uncertain': 2}, 'skipped': {},
+            'uncertain': {'scope_equal': 1, 'scope_different': 1},
+        }
+
+
+@pytest.mark.asyncio
+async def test_commit_after_stamp_is_a_revision_race(tmp_path, monkeypatch, reporting_owner):
+    async with viewer(tmp_path, monkeypatch, 'shadow') as (store, conn, ws):
+        original = conn.revision_views.scope
+
+        def commit(*args):
+            scope = original(*args)
+            store.persistence.sessions.set_title('chat0001', 'after stamp')
+            return scope
+
+        monkeypatch.setattr(conn.revision_views, 'scope', commit)
+        start = publication()
+        assert 'after stamp' not in await send(conn, ws, 1)
+        _, data = _report(tmp_path, start)
+        assert data['revision_views']['window']['mismatches'] == {'revision_race': 1}

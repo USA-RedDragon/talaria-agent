@@ -1,7 +1,7 @@
 """Connection-local subscriptions to proven stored picker pages."""
 import asyncio
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import sqlite3
 import sys
@@ -57,6 +57,7 @@ class _Scope:
     display: tuple
     writer: object
     schema: tuple
+    generation: tuple = field(compare=False)
 
 
 @dataclass(frozen=True)
@@ -117,7 +118,7 @@ class RevisionViews:
             if feed is None:
                 feed = authority.__dict__.setdefault('_picker_feed', _AuthorityFeed(proof[2]))
             self.feed = feed
-        return _Scope(actor, authority.adoption_epoch, rule, profile, route, display_revision(), proof[0][0], proof[1])
+        return _Scope(actor, authority.adoption_epoch, rule, profile, route, display_revision(), proof[0][0], proof[1], proof[0])
 
     def select(self, scope):
         if scope != self._scope:
@@ -229,27 +230,36 @@ class RevisionViews:
         baseline = listing.stored_picker_sessions(authority, actor, sample_revision=revisions.append, **params)
         with phase(SHADOW_PHASE):
             reason = 'fallback_uncertain'
+            detail = 'trial_failed'
             self.comparisons += 1
             try:
                 trial = listing.stored_picker_sessions(authority, actor, view=self, **params)
-                if isinstance(trial, Rendered) and revisions and policy is not None:
+                encoded = _sanitize_surrogates(json.dumps(baseline, ensure_ascii=False))
+                if not isinstance(trial, Rendered):
+                    clean = _sanitize_surrogates(json.dumps(trial, ensure_ascii=False))
+                    cause = 'scope' if self._scope is None else 'page'
+                    detail = cause + ('_equal' if clean == encoded else '_different')
+                elif not revisions or policy is None:
+                    detail = 'baseline_equal' if trial.page.clean == encoded else 'baseline_different'
+                else:
                     generation, rule = revisions[0]
-                    encoded = _sanitize_surrogates(json.dumps(baseline, ensure_ascii=False))
                     if trial.page.clean == encoded:
                         reason = None
                     elif trial.scope.rule != rule or trial.scope.display != policy or display_revision() != policy:
                         reason = 'policy_redaction'
-                    elif trial.generation != generation:
+                    elif (trial.generation != generation
+                          or listing.authority_persistence(authority).sessions.read_generation() != generation):
                         reason = 'revision_race'
                     else:
                         reason = _mismatch(baseline, trial.page.clean)
+                        detail = 'malformed_different'
             except _VIEW_FAILURES:
                 pass
             if reason is None:
                 note('shadow', 'matches')
             else:
                 self.mismatches += 1
-                note('shadow', 'mismatches', reason)
+                note('shadow', 'mismatches', reason, detail=detail if reason == 'fallback_uncertain' else None)
         return baseline
 
     def invalid_reason(self, authority, actor, rendered):

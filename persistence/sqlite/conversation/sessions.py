@@ -982,14 +982,17 @@ class SQLiteSessionRepository:
         if holder is None or holder._db_file_was_replaced():
             return None
         with refusals(holder):
-            generation = holder.read_generation()
-            if not isinstance(generation, tuple):
-                return None
-            row = holder._read_one("""SELECT schema_version, epoch, instance_id,
-                (SELECT value FROM state_meta WHERE key='store_instance_id')
-                FROM pragma_schema_version CROSS JOIN runtime_epoch WHERE singleton=1""")
-            if row is not None and row[3] and generation == holder.read_generation():
-                return generation, tuple(row), holder.db_path
+            for wait_s in (0, 0.05, 0.05):
+                generation = holder.read_generation(wait_s=wait_s)
+                if not isinstance(generation, tuple):
+                    continue
+                row = holder._read_one("""SELECT schema_version, epoch, instance_id,
+                    (SELECT value FROM state_meta WHERE key='store_instance_id')
+                    FROM pragma_schema_version CROSS JOIN runtime_epoch WHERE singleton=1""")
+                if generation == holder.read_generation():
+                    if row is not None and row[3] and not holder._db_file_was_replaced():
+                        return generation, tuple(row), holder.db_path
+                    break
         return None
 
     def read_generation(self) -> Hashable:

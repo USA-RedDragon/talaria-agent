@@ -209,6 +209,8 @@ def stored_picker_sessions(authority, actor, *, limit, include_hidden=False, wor
 
     def read(key=None):
         generation = store.sessions.read_generation()
+        if view is not None and key is not None and not isinstance(generation, tuple):
+            generation = scope.generation
         if sample_revision is not None:
             sample_revision((generation, rule))
         live = authority.sessions.copy() if key is not None else None
@@ -631,7 +633,7 @@ class _PageCache:
             self._size -= old.size
         if key not in self._held:
             note_page_hit(False, 'capacity')
-        return self._held.get(key)
+        return saved
 
 
 def _page_cache(authority):

@@ -848,11 +848,11 @@ class StoreHolder:
                 return object()
             return conn, conn.total_changes, conn.execute("PRAGMA main.data_version").fetchone()[0]
 
-    def read_generation(self) -> Any:
+    def read_generation(self, *, wait_s: float = 0) -> Any:
         """``_write_generation`` as a token callers may keep: equal to nothing while a write transaction is open on
         the writer (its statements count in ``total_changes`` before they commit, so a token taken then would
-        vouch for reads that cannot see them). Never waits: a writer busy now gives a token equal to nothing."""
-        if not self._lock.acquire(blocking=False):
+        vouch for reads that cannot see them). Only worker probes opt into waiting for the writer mutex."""
+        if not self._lock.acquire(timeout=wait_s):
             return object()
         try:
             conn = self._conn

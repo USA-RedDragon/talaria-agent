@@ -14,9 +14,13 @@ _last_warning = {}
 _logger = logging.getLogger(__name__)
 
 
-def note(mode, outcome, reason=None):
+def note(mode, outcome, reason=None, *, detail=None):
     name = PREFIX + mode + '.' + outcome
-    count_event(name if reason is None else name + '.' + reason)
+    if reason is not None:
+        name += '.' + reason
+    if detail is not None:
+        name += '.' + detail
+    count_event(name)
     if outcome != 'mismatches':
         return
     with _warn_lock:
@@ -35,7 +39,10 @@ def totals(rows, mode):
         if name.startswith(prefix):
             field, _, reason = name[len(prefix):].partition('.')
             if reason:
-                result[field][reason] = row['count']
+                reason, _, detail = reason.partition('.')
+                if detail:
+                    result.setdefault('uncertain', {})[detail] = row['count']
+                result[field][reason] = result[field].get(reason, 0) + row['count']
             else:
                 result[field] = row['count']
     if mode == 'shadow':
