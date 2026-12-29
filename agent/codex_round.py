@@ -433,13 +433,19 @@ def clean_prefix_length(cache, field, rows, sanitize):
     """Certify only detached plain rows unchanged by this exact sanitizer."""
     if field not in cache:
         cache[field] = None
+        phase_cpu.cache_event(f"{field}.miss")
         return 0
     previous, size, text = cache[field] or ([], 0, 0)
     count = len(previous)
     if count > len(rows) or not all(map(_match_assembly_row, previous, rows)):
         cache.pop(field, None)
+        phase_cpu.cache_event(f"{field}.invalidate_revision")
+        phase_cpu.cache_event(f"{field}.miss")
         return 0
-    revision, size, text, _ = _bounded_revision(rows, count, size, text)
+    phase_cpu.cache_event(f"{field}.hit" if count else f"{field}.miss")
+    revision, size, text, skipped = _bounded_revision(rows, count, size, text)
+    if skipped:
+        phase_cpu.cache_event(f"{field}.{skipped}")
     if revision and not sanitize(revision):
         committed = previous + revision
         cache[field] = committed, size, text

@@ -32,12 +32,14 @@ def _model_dump(value: Any) -> Any:
 
 def _hook_rows(cls, cache, field, rows, caps, reused):
     from agent.codex_round import _retained_size, matches, snapshot
+    from agent.phase_cpu import cache_event
 
     limit = caps.get("max_sequence", 200)
     key = (field, limit)
     prefix = rows[:limit]
     previous, rendered, chars = cache.get(key, (None, None, 0))
     if previous is None or not matches(previous, prefix):
+        cache_event(f"hook_{field}.miss")
         try:
             saved = snapshot(prefix)
         except (TypeError, RecursionError):
@@ -49,6 +51,10 @@ def _hook_rows(cls, cache, field, rows, caps, reused):
             return cls._hook_jsonable(rows, depth=2, **caps)
         if _retained_size(saved) + _retained_size(rendered) <= 2 * 1024 * 1024:
             cache[key] = saved, rendered, chars
+        else:
+            cache_event(f"hook_{field}.skip_size")
+    else:
+        cache_event(f"hook_{field}.hit")
     reused[field] = chars
     if len(rows) > limit:
         return [*rendered, {"_truncated_items": len(rows) - limit}]

@@ -84,6 +84,7 @@ def _fire_pre_api_request_hook(
             # ``request_messages``/``conversation_history`` are raw langfuse passthroughs.
             # Anthropic (``system``) and Responses/Codex (``instructions``) move the system
             # prompt out of messages; pass it for observability.
+            stage("hook_payload")
             _invoke_hook(
                 "pre_api_request",
                 task_id=effective_task_id,
@@ -215,8 +216,9 @@ def build_api_request(
         api_request_id=api_request_id, effective_task_id=effective_task_id, turn_id=turn_id,
     )
     # The request about to go out keeps its own prefix warm while its reply generates.
-    stage("middleware")
+    stage("cache_warming")
     start_in_flight_prompt_cache_warming(agent, built.api_kwargs)
+    stage("hook_prepare")
     api_kwargs, api_messages, _moa_prepared_request = built.api_kwargs, built.api_messages, built._moa_prepared_request
     _fire_pre_api_request_hook(
         agent, api_kwargs, api_messages, built._llm_middleware_trace, messages=messages,
@@ -226,6 +228,7 @@ def build_api_request(
         effective_task_id=effective_task_id, turn_id=turn_id,
     )
 
+    stage("request_debug")
     if env_var_enabled("HERMES_DUMP_REQUESTS"):
         agent._dump_api_request_debug(api_kwargs, reason="preflight")
 

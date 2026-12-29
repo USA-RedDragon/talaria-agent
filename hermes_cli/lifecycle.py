@@ -33,6 +33,13 @@ def invoke_hook(hook_name: str, **kwargs: Any) -> list[Any]:
 
     if safe_worker_enabled():
         return []
+    if hook_name == "pre_api_request":
+        from agent.phase_cpu import detail
+
+        with detail("hook_observer", parent="model.request_assembly"):
+            _observe(hook_name, **kwargs)
+        with detail("hook_plugins", parent="model.request_assembly"):
+            return _plugin_hooks(hook_name, **kwargs)
     _observe(hook_name, **kwargs)
     return _plugin_hooks(hook_name, **kwargs)
 
