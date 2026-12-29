@@ -60,7 +60,7 @@ def _spawn_all(registry, env, count, seconds):
     for i in range(count):
         command = f"sleep {seconds}; printf 'line-{i}\\n'; printf 'tail-{i}'; exit {i % 7}"
         session = registry.spawn_via_env(env, command, task_id="t1", backend="fake")
-        session.notify_on_complete = i % 2 == 0
+        session.notify_on_complete |= i % 2 == 0
         if i == 7:
             session.watch_patterns = ["line-7"]
         sessions.append(session)
@@ -138,6 +138,13 @@ def test_sixty_processes_on_one_backend_cost_one_exec_per_tick_and_no_thread_eac
         return original_start(thread)
 
     monkeypatch.setattr(threading.Thread, "start", counting_start)
+    join_group = registry._join_env_group
+
+    def join_at_base_cadence(session, env, files):
+        session.notify_on_complete = True
+        join_group(session, env, files)
+
+    monkeypatch.setattr(registry, "_join_env_group", join_at_base_cadence)
     t0 = time.monotonic()
     sessions = _spawn_all(registry, env, COUNT, 1.5)
     spawned = time.monotonic()
