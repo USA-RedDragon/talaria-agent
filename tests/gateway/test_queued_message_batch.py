@@ -57,6 +57,27 @@ async def test_a_single_queued_message_runs_unchanged(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_single_queued_message_reads_batch_preflight_in_one_worker_job(tmp_path, monkeypatch):
+    from gateway.session_message_batch import absorb_queued_messages
+    from tests.gateway.test_session_authority_cancel_settlement import REF
+
+    db, authority = _interactive(tmp_path, monkeypatch)
+    admit_session_input(db, epoch=authority.epoch, principal_id='human', session_id='s',
+                        request_id='head', payload={'text': 'unchanged'})
+    head = claim_session_input(db, epoch=authority.epoch, session_id='s')
+    submitted = []
+    to_thread = asyncio.to_thread
+
+    async def offload(fn, *args, **kwargs):
+        submitted.append(fn)
+        return await to_thread(fn, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, 'to_thread', offload)
+    assert await absorb_queued_messages(authority, REF, authority.sessions['s'], head) is head
+    assert len(submitted) == 1
+
+
+@pytest.mark.asyncio
 async def test_a_command_or_an_event_in_the_middle_splits_the_batch(tmp_path, monkeypatch):
     db, authority = _interactive(tmp_path, monkeypatch)
     turns = _Turns(monkeypatch)

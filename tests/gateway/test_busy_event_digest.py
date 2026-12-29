@@ -80,6 +80,32 @@ def _ledger(db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('preclaim', [True, False])
+async def test_digest_empty_probe_uses_one_worker_job(tmp_path, monkeypatch, preclaim):
+    from gateway.session_event_digest import absorb_followers, await_burst
+
+    db, authority = _authority(tmp_path, monkeypatch)
+    _config(tmp_path, debounce=2)
+    live = authority.sessions['s']
+    row = {'seq': 1, 'principal_id': 'automation:route',
+           'payload': {'text': 'offline', 'local_automation_v1': {'identity': 'offline'}}}
+    submissions = []
+    to_thread = asyncio.to_thread
+
+    async def offload(fn, *args, **kwargs):
+        submissions.append(fn)
+        return await to_thread(fn, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, 'to_thread', offload)
+    with db:
+        if preclaim:
+            await await_burst(authority, REF, live)
+        else:
+            assert await absorb_followers(authority, REF, live, row) is row
+    assert len(submissions) == 1
+
+
+@pytest.mark.asyncio
 async def test_events_during_a_turn_start_one_digest_turn_at_its_boundary(tmp_path, monkeypatch):
     db, authority = _authority(tmp_path, monkeypatch)
     _viewed(authority)

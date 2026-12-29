@@ -346,19 +346,27 @@ class GatewayGoalsMixin:
 
     async def _post_turn_manager(self, session_entry: Any, label: str, module: str, load):
         """Shared head of the post-turn hooks: ``load()`` imports the manager module and returns a
-        ``session_id -> manager`` factory; None when unavailable / no session id. Warms the
-        SessionDB cache first — a cold cache at the turn boundary drops the read/write."""
-        try:
-            factory = load()
-        except Exception as exc:
-            logger.debug("%s: %s module unavailable: %s", label, module, exc)
-            return None
+        ``session_id -> manager`` factory; None when unavailable / no session id. Warm and load
+        in one worker with the caller's profile context."""
         sid = getattr(session_entry, "session_id", None) or ""
         if not sid:
             return None
-        await self._warm_goals_session_db(label)
-        # The manager loads its state from state.db on construction: off the loop, in this scope.
-        return await asyncio.to_thread(factory, sid)
+
+        def prepare():
+            try:
+                factory = load()
+            except Exception as exc:
+                logger.debug("%s: %s module unavailable: %s", label, module, exc)
+                return None
+            try:
+                from hermes_cli.goals import _get_session_db
+
+                _get_session_db()
+            except Exception as exc:
+                logger.warning("%s: session DB warm-up failed: %s", label, exc)
+            return factory(sid)
+
+        return await asyncio.to_thread(prepare)
 
     async def _post_turn_goal_continuation(
         self, *, session_entry: Any, source: Any, final_response: str,
@@ -425,7 +433,10 @@ class GatewayGoalsMixin:
             return lambda sid: GoalManager(session_id=sid)
 
         mgr = await self._post_turn_manager(session_entry, "goal answer", "goals", _load)
-        return bool(mgr is not None and await asyncio.to_thread(mgr.resume_if_answered))
+        state = mgr.state if mgr is not None else None
+        if state is None or state.status != "paused" or not state.awaiting_user:
+            return False
+        return await asyncio.to_thread(mgr.resume_if_answered)
 
     async def _post_turn_goal_start(
         self, *, session_entry: Any, source: Any, final_response: str, run_generation: int | None = None,

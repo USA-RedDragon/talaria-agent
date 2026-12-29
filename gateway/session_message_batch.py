@@ -63,10 +63,13 @@ def _batch_row(head, rows):
     return row
 
 
-def _interactive(authority, session_id, live):
-    from gateway.session_queued_controls import _interactive as interactive
+def _batch_candidates(authority, session_id, live):
+    from gateway.session_event_digest import _pending
+    from gateway.session_queued_controls import _interactive
     with live.event_stream.lock:
-        return interactive(authority, session_id)
+        if not _interactive(authority, session_id):
+            return ()
+    return _pending(authority, session_id)
 
 
 def _authorized(authority, ref, live, row):
@@ -88,10 +91,7 @@ async def absorb_queued_messages(authority, ref, live, row):
     if row.get('resume') is not None or row.get('event_digest') or not plain_message(row):
         return row
     try:
-        if not await asyncio.to_thread(_interactive, authority, ref.session_id, live):
-            return row
-        from gateway.session_event_digest import _pending
-        pending = await asyncio.to_thread(_pending, authority, ref.session_id)
+        pending = await asyncio.to_thread(_batch_candidates, authority, ref.session_id, live)
     except Exception:
         logger.warning('Message batch read failed for %s', ref.session_id, exc_info=True)
         return row

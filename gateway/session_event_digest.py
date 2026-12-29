@@ -150,16 +150,20 @@ def _pending(authority, session_id):
     return [admission_row(r) for r in authority_persistence(authority).admissions.list(session_id=session_id)]
 
 
+def _digest_candidates(authority, session_id, *, debounce=False):
+    enabled, window = settings(authority)
+    if not enabled or (debounce and window <= 0):
+        return 0., ()
+    deadline = time.monotonic() + window if debounce else 0.
+    return deadline, _pending(authority, session_id)
+
+
 async def await_burst(authority, ref, live):
     """Before a drain's first claim: an idle chat whose FIFO head is a background event waits up to the
     debounce window so the rest of a burst joins its digest. Returns at once for anything else."""
     try:
-        enabled, window = await asyncio.to_thread(settings, authority)
-        if not enabled or window <= 0:
-            return
-        deadline = time.monotonic() + window
+        deadline, rows = await asyncio.to_thread(_digest_candidates, authority, ref.session_id, debounce=True)
         while True:
-            rows = await asyncio.to_thread(_pending, authority, ref.session_id)
             if not rows or rows[0]['status'] != 'queued' or not digestible(rows[0]) or _noted(live, rows[0]):
                 return
             if any(row['status'] == 'queued' and not _joins(rows[0], row) for row in rows[1:]):
@@ -169,6 +173,7 @@ async def await_burst(authority, ref, live):
                     or authority.sessions.get(ref.session_id) is not live):
                 return
             await asyncio.sleep(min(_DEBOUNCE_STEP_S, remaining))
+            rows = await asyncio.to_thread(_pending, authority, ref.session_id)
     except asyncio.CancelledError:
         raise
     except Exception:
@@ -182,10 +187,7 @@ async def absorb_followers(authority, ref, live, row):
     if row.get('resume') is not None or not digestible(row) or _noted(live, row):
         return row
     try:
-        enabled, _ = await asyncio.to_thread(settings, authority)
-        if not enabled:
-            return row
-        pending = await asyncio.to_thread(_pending, authority, ref.session_id)
+        _, pending = await asyncio.to_thread(_digest_candidates, authority, ref.session_id)
     except Exception:
         logger.warning('Event digest read failed for %s', ref.session_id, exc_info=True)
         return row
