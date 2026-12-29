@@ -118,6 +118,8 @@ class _ReceiptView:
     drains the accounting queue.
     """
 
+    read_only = True
+
     def __init__(self, conn):
         self.conn = conn
 
