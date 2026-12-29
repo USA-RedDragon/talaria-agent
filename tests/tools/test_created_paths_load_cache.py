@@ -264,6 +264,60 @@ def test_listing_reuses_unchanged_rows_across_journal_edits(monkeypatch, tmp_pat
     assert revised == cp.load_listing('chat')
 
 
+def test_listing_size_edits_reuse_visibility_with_hidden_and_gone_rows(monkeypatch, tmp_path):
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    data = _record(tmp_path, 15)
+    data['entries'][0]['exists'] = False
+    data['entries'][2].update(path=f'{tmp_path}/lane-1/hidden', by='other')
+    cp._save('chat', data)
+    before = cp.load_listing('chat')
+    scans = []
+    prefixes = cp._Coverage.count_prefixes
+
+    def counted(paths):
+        scans.append(len(paths))
+        return prefixes(paths)
+
+    cp._uncovered_positions.cache_clear()
+    monkeypatch.setattr(cp._Coverage, 'count_prefixes', staticmethod(counted))
+    for i in (1, 2, 7):
+        with cp._editing('chat') as edit:
+            edit.row(edit.data['entries'][i]).update(size=99, checked=100)
+    after = cp.load_listing('chat')
+    assert after['entries'][0]['size'] == 99
+    assert after['entries'][5]['size'] == 99
+    assert before['entries'][0]['size'] == 1
+    assert not scans
+    with cp._editing('chat') as edit:
+        edit.row(edit.data['entries'][1])['exists'] = False
+    revealed = cp.load_listing('chat')
+    assert revealed['entries'][0]['path'].endswith('/hidden')
+    assert revealed['entries'][0]['size'] == 99
+    cp._LOADED.pop('chat')
+    assert cp.load_listing('chat') == revealed
+
+
+def test_listing_reclassifies_only_changed_prefixes(monkeypatch, tmp_path):
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    data = _record(tmp_path, 100)
+    data['entries'][1].update(path=f'{tmp_path}/lane-0/hidden', by='other')
+    cp._save('chat', data)
+    assert len(cp.load_listing('chat')['entries']) == 99
+    probes = []
+    covered = cp._Coverage.covered
+
+    def counted(path, prefixes):
+        probes.append(path)
+        return covered(path, prefixes)
+
+    monkeypatch.setattr(cp._Coverage, 'covered', staticmethod(counted))
+    with cp._editing('chat') as edit:
+        edit.row(edit.data['entries'][0])['exists'] = False
+    revised = cp.load_listing('chat')
+    assert revised['entries'][0]['path'].endswith('/hidden')
+    assert probes == [revised['entries'][0]['path']]
+
+
 def test_listing_shares_only_immutable_visible_data(monkeypatch, tmp_path):
     import pytest
 

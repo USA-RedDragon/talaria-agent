@@ -177,11 +177,12 @@ def _locked(path: Path):
 class _Index:
     """Lookups over one ledger version that a record extends in place instead of rebuilding."""
 
-    __slots__ = ("clear", "covered_by", "dirs", "index", "keys", "live", "pos", "sorted", "unique")
+    __slots__ = ("clear", "covered_by", "dirs", "index", "keys", "live", "pos", "refreshed", "sorted", "unique")
 
     def __init__(self, data: dict):
         entries = data["entries"]
         index = {cold.path_of(e): e for e in cold.records(entries)}
+        self.refreshed = False
         self.sorted: Optional[list] = None
         self.covered_by = {cold.path_of(c): cold.path_of(e) for e in cold.stored(entries) for c in cold.children(e)}
         self.unique = len(index) == len(entries) + sum(len(cold.children(e)) for e in cold.stored(entries))
@@ -291,7 +292,8 @@ class _Index:
     def replace(self, entries: list, rows: dict, drops: set, added: tuple = (), uncover: frozenset = frozenset()) -> bool:
         """Swap changed rows (path -> row), drop rows (path, time) and append new rows, recompacting only the roots
         they touch, as ``_compact_entries`` of the whole ledger would; False when it cannot tell."""
-        if self.unique and not (added or drops or uncover) and self._refresh_roots(entries, rows):
+        self.refreshed = self.unique and not (added or drops or uncover) and self._refresh_roots(entries, rows)
+        if self.refreshed:
             return True
         touched: set[str] = set()
         new = [e.get("path") for e in added]
@@ -457,12 +459,16 @@ class _Ledger:
     lane_rows: dict = field(default_factory=dict, repr=False, compare=False)
     live_by_creator: Optional[cold.LiveByCreator] = field(default=None, repr=False, compare=False)
     listing_rows: tuple = field(default=(), repr=False, compare=False)
+    listing_aligned: bool = field(default=False, repr=False, compare=False)
+    listing_coverage: Optional[_Coverage] = field(default=None, repr=False, compare=False)
     packed_counts: bool = False
     durable: bool = False
 
-    def inherit_lanes(self, prior: Optional[_Ledger]) -> _Ledger:
+    def inherit_lanes(self, prior: Optional[_Ledger], *, refreshed=False) -> _Ledger:
         if prior is not None:
+            self.listing_aligned = prior.listing_aligned and (refreshed or self.data["entries"] is prior.data["entries"])
             self.listing_rows = prior.listing_rows
+            self.listing_coverage = prior.listing_coverage
         if prior is not None and self.data["entries"] is prior.data["entries"]:
             if self.data.get("names") is prior.data.get("names") and "listing" in prior.__dict__:
                 self.listing = prior.listing
@@ -508,19 +514,33 @@ class _Ledger:
 
     @functools.cached_property
     def listing(self):
-        live = uncovered_entries([e for e in cold.stored(self.data["entries"]) if isinstance(e, dict) and e.get("path")])
-        previous = {id(source): frozen for source, frozen in self.listing_rows}
-        rows = []
+        stored = cold.stored(self.data['entries'])
         reusable = []
-        for row in live:
-            frozen = previous.get(id(row))
-            if frozen is None:
-                frozen = _freeze({k: v for k, v in row.items() if k != "covered"})
-            if "covered" not in row:
-                reusable.append((row, frozen))
-            rows.append(frozen)
+        if self.listing_aligned:
+            for saved in self.listing_rows:
+                slot, source, _ = saved
+                row = stored[slot]
+                reusable.append(saved if row is source else _listing_row(slot, row))
+        else:
+            live = [(slot, e) for slot, e in enumerate(stored)
+                    if isinstance(e, dict) and e.get('path') and e.get('exists', True)]
+            paths = {p for _, e in live if isinstance(p := e['path'], str)}
+            self.listing_coverage = _Coverage.build(paths, self.listing_coverage)
+            previous = {id(source): frozen for _, source, frozen in self.listing_rows if source is not None}
+            for slot, row in live:
+                if isinstance(row['path'], str) and row['path'] in self.listing_coverage.hidden:
+                    continue
+                frozen = previous.get(id(row))
+                reusable.append((slot, row, frozen) if frozen is not None else _listing_row(slot, row))
         self.listing_rows = tuple(reusable)
-        return MappingProxyType({"names": _freeze(self.data["names"]), "entries": tuple(rows)})
+        self.listing_aligned = True
+        return MappingProxyType({'names': _freeze(self.data['names']), 'entries': tuple(t[2] for t in reusable)})
+
+
+def _listing_row(slot, row):
+    if 'covered' in row:
+        return slot, None, _freeze({k: v for k, v in row.items() if k != 'covered'})
+    return slot, row, _freeze(row)
 
 
 _LOADED: dict[str, _Ledger] = {}
@@ -1140,7 +1160,9 @@ def _append_op(key, fd, ledger, data, published, op):
     _note_change(path)
     st = os.fstat(fd)
     result = _Ledger((base, (st.st_ino, st.st_size)), data, st.st_size, published,
-                     packed_counts=ledger.packed_counts, durable=True).inherit_lanes(ledger)
+                     packed_counts=ledger.packed_counts, durable=True)
+    refreshed = bool(op.get("rows") and not op.get("put") and published is not None and published.refreshed)
+    result.inherit_lanes(ledger, refreshed=refreshed)
     with _LOADED_LOCK:
         _LOADED[key] = result
     _fold_if_due(key, base[2], st.st_size)
