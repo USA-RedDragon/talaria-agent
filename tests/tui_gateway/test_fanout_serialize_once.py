@@ -109,3 +109,45 @@ def test_admitted_frame_is_frozen_against_caller_mutation():
     event['params']['payload']['text'] = 'after'
     wait_until(lambda: peer.frames, timeout=10, what='the frame delivered')
     assert peer.frames[0]['params']['payload']['text'] == 'before'
+
+
+def test_no_viewer_skips_fanout_encoding_but_late_viewer_gets_tool_history(monkeypatch):
+    from gateway.session_events import SessionEvents
+
+    encodes = []
+    real = transport_mod.serialize_frame
+
+    def serialize(obj, *args):
+        encodes.append(obj['params']['type'])
+        return real(obj, *args)
+
+    monkeypatch.setattr(transport_mod, 'serialize_frame', serialize)
+    events = SessionEvents()
+    mirror, observed = [], []
+    events.mirror = mirror.append
+    events.observers.add(observed.append)
+    start = {'tool_id': 't1', 'args': {'path': 'résumé.txt'}}
+    assert events.publish('s', start, event_type='tool.start')
+    start['args']['path'] = 'later mutation'
+    peer = _DictPeer()
+    received = threading.Event()
+
+    def record(frame):
+        peer.frames.append(frame)
+        if len(peer.frames) == 2:
+            received.set()
+        return True
+
+    peer.write = record
+    with events.lock:
+        events.catch_up(peer, events.epoch, 0)
+        assert events.fanout.attach(peer)
+    assert events.publish('s', {'tool_id': 't1', 'result': 'first\nsecond'}, event_type='tool.complete')
+    assert received.wait(5)
+    params = [frame['params'] for frame in peer.frames]
+    assert [p['type'] for p in params] == ['tool.start', 'tool.complete']
+    assert [p['seq'] for p in params] == [1, 2]
+    assert params[0]['payload']['args']['path'] == 'résumé.txt'
+    assert params[1]['payload']['result'] == 'first\nsecond'
+    assert params == mirror == [frame['params'] for frame in observed]
+    assert encodes == ['tool.complete']

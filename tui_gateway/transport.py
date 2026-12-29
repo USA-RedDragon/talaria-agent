@@ -336,6 +336,8 @@ class FanoutTransport:
         replaces the dropped backlog, so a socket that is still healthy learns it must resume
         rather than silently continuing with partial history. Without such a notice the peer's
         transport is closed so the client notices, reconnects and replays."""
+        if not self._peers:
+            return False
         # Freeze the queued frame so a caller cannot mutate it after admission. Same serialization
         # guard as the single-peer transports: an unserializable frame reaches every peer as -32603.
         # Every peer's serialize_frame reuses this text (``EncodedFrame``): one encode per event.
