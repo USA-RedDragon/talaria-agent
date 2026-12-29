@@ -285,7 +285,7 @@ def _neutralize_harmony_tokens(text: str) -> str:
     return "".join(result) + text[cursor:]
 
 
-def _neutralize_harmony_structure(value: Any) -> Any:
+def _neutralize_harmony_structure(value: Any, *, owned: bool = False) -> Any:
     """Neutralize JSON-like values (tuples → lists). A reserved token in an object *key* is
     rejected, not rewritten — renaming could desync a tool schema from the executor contract."""
     if isinstance(value, str):
@@ -293,12 +293,19 @@ def _neutralize_harmony_structure(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_neutralize_harmony_structure(item) for item in value]
     if isinstance(value, dict):
-        if any(isinstance(key, str) and _neutralize_harmony_tokens(key) != key for key in value):
-            raise ValueError(
-                "Reserved Harmony tokens in a JSON object key cannot be "
-                "neutralized without changing its contract."
-            )
-        return {key: _neutralize_harmony_structure(item) for key, item in value.items()}
+        for key in value:
+            if isinstance(key, str) and "<" in key and _neutralize_harmony_tokens(key) != key:
+                raise ValueError(
+                    "Reserved Harmony tokens in a JSON object key cannot be "
+                    "neutralized without changing its contract."
+                )
+        result = value if owned else {}
+        for key, item in value.items():
+            if type(item) is str:
+                result[key] = _neutralize_harmony_tokens(item) if "<" in item else item
+            else:
+                result[key] = _neutralize_harmony_structure(item)
+        return result
     return value
 
 
@@ -1240,7 +1247,10 @@ def _preflight_codex_api_kwargs(
             raise ValueError("Codex Responses request 'tools' must be a list when provided.")
         with detail("tool_schema"):
             normalized_tools = [_preflight_tool(tool, idx) for idx, tool in enumerate(tools)]
-            normalized["tools"] = _neutralize_harmony_structure(normalized_tools) if sanitize_harmony_tokens else normalized_tools
+            if sanitize_harmony_tokens:
+                for tool in normalized_tools:
+                    _neutralize_harmony_structure(tool, owned=True)
+            normalized["tools"] = normalized_tools
     if api_kwargs.get("store", False) is not False:
         raise ValueError("Codex Responses contract requires 'store' to be false.")
     for key, accept, coerce in _PREFLIGHT_OPTIONAL_FIELDS:

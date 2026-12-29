@@ -244,6 +244,35 @@ def test_harmony_neutralizer_handles_format_controls_anywhere_in_token():
         assert _neutralize_harmony_tokens(token) == "<｜start｜>"
 
 
+def test_harmony_detaches_nested_values_without_rebuilding_normalized_tools(monkeypatch):
+    from agent import codex_responses_adapter as adapter
+
+    tools = [
+        {"type": "function", "name": "read", "parameters": {"enum": ["plain", _harmony_token("call")]}},
+        {"type": "web_search", "filters": {"allowed_domains": ["example.org"]}},
+    ]
+    built = []
+    preflight = adapter._preflight_tool
+
+    def record(tool, idx):
+        result = preflight(tool, idx)
+        built.append(result)
+        return result
+
+    monkeypatch.setattr(adapter, "_preflight_tool", record)
+    normalized = _preflight_codex_api_kwargs({
+        "model": "gpt-5-codex", "instructions": "test", "input": [{"role": "user", "content": "hello"}],
+        "tools": tools,
+    }, sanitize_harmony_tokens=True)["tools"]
+    assert normalized[0]["parameters"]["enum"] == ["plain", "<｜call｜>"]
+    normalized[0]["parameters"]["enum"].clear()
+    normalized[1]["filters"]["allowed_domains"].clear()
+    assert tools[0]["parameters"]["enum"] == ["plain", _harmony_token("call")]
+    assert tools[1]["filters"]["allowed_domains"] == ["example.org"]
+    assert len(built) == len(normalized) == 2
+    assert all(a is b for a, b in zip(built, normalized))
+
+
 def test_codex_api_preflight_sanitizes_tuple_values_in_tool_schemas():
     kwargs = {
         "model": "gpt-5-codex",
