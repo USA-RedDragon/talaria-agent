@@ -233,3 +233,40 @@ async def test_idle_steps_do_not_poll_and_changed_inputs_run_off_loop(lanes, mon
     assert len(workers) == 2
     assert not any(str(stable) in script for script in scripts)
     assert touched and threading.get_ident() not in touched
+
+
+def test_refresh_skips_cold_tombstones_and_reuses_unchanged_roots(lanes, monkeypatch):
+    entries = cp.cold.compress([
+        {"path": f"/work/{i}", "by": "worker-0", "exists": i % 2 == 0} for i in range(400)
+    ], cp._may_ask)
+    data = {"entries": entries}
+    monkeypatch.setattr(cp, "_snapshot", lambda key: data)
+    monkeypatch.setattr(cp, "_home", lambda run: "/home")
+    probes = []
+
+    def measure(run, paths, big, result):
+        probes.extend(paths)
+        result["sizes"].update(dict.fromkeys(paths, 4096))
+
+    monkeypatch.setattr(df, "_measure", measure)
+    assert df.refresh(lanes[0], object(), now=1)
+    old = df._CACHE["fleet"]
+    assert len(old["sizes"]) == 200
+    probes.clear()
+    reads, validations = [], []
+    read, valid = cp.cold.read, cp._valid_path
+    monkeypatch.setattr(cp.cold, "read", lambda row: reads.append(1) or read(row))
+    monkeypatch.setattr(cp, "_valid_path", lambda path: validations.append(path) or valid(path))
+    data = {**data, "names": {"worker-0": "renamed"}}
+    assert df.refresh(lanes[0], object(), now=20)
+    quiet = df._CACHE["fleet"]
+    assert not probes and not reads and not validations
+    assert quiet["sizes"] is old["sizes"] and quiet["fs"] is old["fs"]
+    updated = cp.cold.copy_entries(entries)
+    updated.append({"path": "/work/new"})
+    data = {"entries": updated}
+    assert df.refresh(lanes[0], object(), now=40)
+    assert probes == validations == ["/work/new"]
+    assert not reads
+    assert df._CACHE["fleet"]["sizes"] == {**old["sizes"], "/work/new": 4096}
+    assert len(old["sizes"]) == 200

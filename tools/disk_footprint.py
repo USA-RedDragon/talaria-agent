@@ -133,23 +133,38 @@ def _batches(paths):
         yield batch
 
 
-def _changes(data: dict, old: dict, full: bool) -> tuple[dict, set]:
+def _changes(data: dict, old: dict, full: bool) -> tuple[dict, set, set, bool]:
     previous = old.get("rows", {})
-    finished = set(data.get("finished") or ()) - set(old.get("data", {}).get("finished") or ())
-    rows, dirty = {}, set()
-    for entry in data["entries"]:
-        if not isinstance(entry, dict) or not entry.get("exists", True):
-            continue
-        p = entry.get("path")
-        if not cp._valid_path(p) or p.startswith(cp.VOLUME_PREFIX):
-            continue
-        rows[p] = entry
-        if full or entry is not previous.get(p) or entry.get("by") in finished:
-            dirty.add(p)
+    prior = old.get("data", {})
+    finished = set(data.get("finished") or ()) - set(prior.get("finished") or ())
+    dirty = set()
+    unique = True
+    if not full and data["entries"] is prior.get("entries") and old.get("unique"):
+        rows = previous
+        if finished:
+            dirty.update(p for p, entry in rows.items() if entry.get("by") in finished)
+    else:
+        rows = {}
+        for entry in cp.cold.stored(data["entries"]):
+            if not isinstance(entry, dict) or not entry.get("exists", True):
+                continue
+            p = entry.get("path")
+            if not isinstance(p, str):
+                continue
+            if entry is not previous.get(p):
+                if not cp._valid_path(p) or p.startswith(cp.VOLUME_PREFIX):
+                    continue
+                dirty.add(p)
+            elif full or entry.get("by") in finished:
+                dirty.add(p)
+            if p in rows:
+                unique = False
+            rows[p] = entry
+    removed = previous.keys() - rows.keys() if previous and rows is not previous and not full else set()
     if previous and not full:
-        for p in dirty | (previous.keys() - rows.keys()):
+        for p in dirty | removed:
             dirty.update(parent for parent in cp._ancestors(p) if parent in rows)
-    return rows, dirty
+    return rows, dirty, removed, unique
 
 
 _STAT = "stat -c 'K\t%f\t%d:%i:%y:%z:%b:%B\t%n' -- \"$@\" 2>/dev/null"
@@ -208,15 +223,27 @@ def refresh(agent: Any, run: Any, now: Optional[float] = None) -> bool:
         old = _CACHE.get(key, {})
     expired = not old or now - old["at"] >= s.cache_s
     full = not old or (expired and old["data"] is data) or s.step_bytes != old["step"]
-    rows, dirty = _changes(data, old, full)
+    rows, dirty, removed, unique = _changes(data, old, full)
     big = {p for p in dirty if rows[p].get("dir") and int(rows[p].get("size") or 0) >= s.step_bytes // 5}
-    result = {"at": now, "step": s.step_bytes,
+    result = {"at": now, "step": s.step_bytes, "unique": unique,
               "rows": rows, "data": data, "home": old.get("home", "")}
+    discard = dirty | removed if removed else dirty
     for name in ("sizes", "fs", "regen", "stamps"):
-        result[name] = {p: v for p, v in old.get(name, {}).items() if p in rows and p not in dirty}
-    result["gone"] = old.get("gone", set()).intersection(rows) - dirty
+        previous = old.get(name, {})
+        if full:
+            result[name] = {}
+        elif discard:
+            result[name] = previous.copy()
+            for p in discard:
+                result[name].pop(p, None)
+        else:
+            result[name] = previous
+    result["gone"] = set() if full else old["gone"]
+    if not full and discard:
+        result["gone"] = old["gone"] - discard
     try:
-        for batch in _batches(p for p in rows if p in dirty):
+        changed = (p for p in rows if p in dirty) if dirty else ()
+        for batch in _batches(changed):
             candidates = [] if full or expired else [p for p in batch if p in old["stamps"]]
             stamps = _stamps(run, candidates) if candidates else {}
             pending = []
