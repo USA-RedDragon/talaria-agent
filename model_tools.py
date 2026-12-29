@@ -278,6 +278,9 @@ def _tool_defs_cache_key(
     schemas), kanban context, profile scope. check_fn verdicts expire the entry
     itself (see get_tool_definitions).
     """
+    from gateway.session_context import bound_session_env
+    if bound_session_env("HERMES_CRON_SESSION") == "1":
+        return None
     profile_scope = check_fn_cache_scope()
     if profile_scope == CHECK_FN_CACHE_BYPASS:
         return None

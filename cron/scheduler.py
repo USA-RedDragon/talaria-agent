@@ -2281,7 +2281,7 @@ class _CronRunScope:
     driving the agent. Delivery reads job["origin"] / HERMES_CRON_AUTO_DELIVER_* directly.
     """
 
-    def __init__(self, job: dict, job_id: str, execution_id: Optional[str]):
+    def __init__(self, job: dict, job_id: str, execution_id: Optional[str], *, session_id: str = ""):
         from gateway.session_context import set_session_vars, _VAR_MAP
         from tools.terminal_tool import record_session_cwd
 
@@ -2289,6 +2289,7 @@ class _CronRunScope:
         # Resolve workdir BEFORE set_session_vars so it owns the _SESSION_CWD set/clear.
         self.workdir = _resolve_job_workdir(job, job_id)
         self._ctx_tokens = set_session_vars(
+            session_id=session_id,
             platform="",
             chat_id="",
             chat_name="",
@@ -2513,6 +2514,9 @@ class _FireAudit:
 
 
 
+_DEVICE_WAIT_SECONDS = 60.0
+
+
 def run_job(
     job: dict, *, defer_agent_teardown: Optional[list] = None, extra_prompt: Optional[str] = None,
     cancel_event: Optional[_CancelEventLike] = None, execution_id: Optional[str] = None,
@@ -2559,7 +2563,7 @@ def run_job(
 
         logger.info("Running job '%s' (ID: %s)", job_name, job_id)
         logger.info("Prompt: %s", prompt[:100])
-        scope = _CronRunScope(job, job_id, execution_id)
+        scope = _CronRunScope(job, job_id, execution_id, session_id=_cron_session_id)
         scope.enter()
         if scope.workdir:
             logger.info("Job '%s': using task-scoped workdir %s", job_id, scope.workdir)
@@ -2573,10 +2577,13 @@ def run_job(
             return setup.blocked
         model = setup.model
 
+        from cron.device_startup import verify_device, wait_for_device
+        binding = wait_for_device(_get_hermes_home(), job_id, cancel_event, _DEVICE_WAIT_SECONDS)
         # Open state.db only after every early-return gate has passed.
         _session_db = _open_cron_session_db(job)
         agent = _construct_cron_agent(AIAgent, job, _cfg, setup, workdir=scope.workdir, session_id=_cron_session_id,
                                       session_db=_session_db, persistence=_session_db)
+        verify_device(job_id, binding, agent)
         _audit = _FireAudit(job, job_id, model)
 
         from gateway.session_cron import run_viewer

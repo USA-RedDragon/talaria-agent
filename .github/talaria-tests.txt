@@ -292,6 +292,7 @@ tests/cron/test_cron_mcp_toolset_empty_block.py
 tests/cron/test_cron_recovery.py
 tests/cron/test_cron_run_own_approval_key.py
 tests/cron/test_cron_workdir.py
+tests/cron/test_device_startup.py
 tests/cron/test_due_scan_save_failure.py
 tests/cron/test_execution_ledger.py
 tests/cron/test_jobs.py

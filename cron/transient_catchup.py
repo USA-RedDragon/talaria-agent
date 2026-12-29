@@ -58,6 +58,7 @@ REASONS = {
     "usage_limit": "the Claude usage limit was reached",
     "provider_outage": "the model provider was down or overloaded",
     "network": "the network or DNS was unreachable",
+    "device": "the scheduled device or its tools were unavailable",
 }
 
 # Failure reasons the agent's classifier stamps on a failed turn (agent/error_classifier.py).
@@ -140,6 +141,7 @@ def _sent_before_failure(result: dict) -> list[str]:
 def classify_failure(exc: BaseException, *, agent: Any = None) -> Optional[dict]:
     """``{"reason", "detail", "resets_at", "provider", "model", "partial"}`` for a transient failure,
     or None for a real one (the job's own error, a tool failure, a refusal, a bad config)."""
+    from cron.device_startup import DeviceUnavailable
     from cron.scheduler_preflight import _is_transient_provider_resolve_error
 
     reason = None
@@ -148,6 +150,9 @@ def classify_failure(exc: BaseException, *, agent: Any = None) -> Optional[dict]
     provider = getattr(agent, "provider", None)
     model = getattr(agent, "model", None)
     for item in _chain(exc):
+        if isinstance(item, DeviceUnavailable):
+            reason = "device"
+            break
         if isinstance(item, CronAgentFailure):
             result = item.result or {}
             fr = str(result.get("failure_reason") or "")
@@ -412,6 +417,10 @@ def service_pending(*, probe: Optional[Callable] = None, primary_ready: Optional
             verdicts[job["id"]] = "drop"
         elif state.get("ready"):
             verdicts[job["id"]] = "rearm"
+        elif state.get("reason") == "device":
+            from cron.device_startup import ready
+            from cron.scheduler import _get_hermes_home
+            verdicts[job["id"]] = "ready" if ready(_get_hermes_home(), job["id"]) else "wait"
         else:
             verdicts[job["id"]] = "ready" if _ready(state, now, probe, primary_ready, cache) else "wait"
     dropped: list[dict] = []
