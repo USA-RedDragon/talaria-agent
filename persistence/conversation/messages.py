@@ -987,6 +987,7 @@ class SegmentPage:
     full: bool
     edge: Optional[tuple[int, int]]
     start: Optional[int]
+    raw_count: Optional[int] = field(default=None, compare=False)
 
 
 @runtime_checkable

@@ -7,6 +7,7 @@ from collections import OrderedDict
 from contextlib import contextmanager
 
 from gateway.rpc_latency import note_page_hit
+from gateway.session_transcript_window import Windows
 from session_rules.transcript_metrics import current as current_read, measure
 
 try:
@@ -33,8 +34,12 @@ def poll_generation(authority):
     return current[1] if current is not None and current[0] is authority else None
 
 
-def _encode(result, frame):
-    encoded = json.dumps(result, ensure_ascii=False)
+def _encode(result, frame, *, rows=None):
+    if rows is None:
+        encoded = json.dumps(result, ensure_ascii=False)
+    else:
+        envelope = json.dumps({**result, 'rows': []}, ensure_ascii=False)
+        encoded = envelope.replace('"rows": []', '"rows": [' + rows + ']', 1)
     clean = None
     if frame:
         from agent.message_sanitization import _sanitize_surrogates
@@ -189,6 +194,7 @@ class TranscriptCache:
         self.size = 0
         self.lineages = OrderedDict()
         self.lineage_size = 0
+        self.windows = Windows()
         self.evicted = OrderedDict()
         self.scrubs = OrderedDict()
         self.scrub_size = 0
@@ -200,6 +206,7 @@ class TranscriptCache:
         limit = min(self.BYTES // 4, self.BYTES - self.size)
         while self.scrubs and self.scrub_size > limit:
             self.scrub_size -= self.scrubs.popitem(last=False)[1]
+        self.windows.trim(self.BYTES - self.size - self.scrub_size)
 
     def lineage(self, session_id, proof, load, valid):
         with self.lock:
@@ -306,8 +313,8 @@ class TranscriptCache:
                 packed = _pack(json.dumps(changes, ensure_ascii=False))
             projection = tail['home'], packed, tail['display_revision'], tail.get('commentary')
         if (read := current_read.get()) is not None:
-            read['rows_encoded'] += len(result['rows'])
-        encoded, clean, size = _encode(result, True)
+            read['rows_encoded'] += (tail or {}).get('fresh_rows', len(result['rows']))
+        encoded, clean, size = _encode(result, True, rows=(tail or {}).get('encoded_rows'))
         reply = _with_frame(reply, clean)
         if clean is None or clean is encoded:
             encoded = _pack(encoded)

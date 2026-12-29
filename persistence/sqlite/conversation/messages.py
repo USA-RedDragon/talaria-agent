@@ -816,13 +816,13 @@ class SQLiteMessageRepository:
                                 inclusive: bool = False) -> SegmentPage:
         holder = self._store.holder()
         with _refusals(holder, session_id):
-            found, full, edge, start = stored_reads.segment_page_messages(
+            found, full, edge, start, raw_count = stored_reads.segment_page_messages(
                 holder, session_id, latest=latest, after=None if after is None else (int(after[0]), int(after[1])),
                 count=count, inclusive=inclusive)
         return SegmentPage(messages=tuple(PagedMessage(message=ConversationMessage.from_openai_message(message),
                                                        position=int(position), durable_id=MessageId(int(durable)))
                                           for message, (position, durable) in found),
-                           full=full, edge=None if edge is None else (int(edge[0]), int(edge[1])), start=start)
+                           full=full, edge=None if edge is None else (int(edge[0]), int(edge[1])), start=start, raw_count=raw_count)
 
     def transcript_handoff_rows(self, shown_ids: Sequence[MessageId], segment_ids: Sequence[SessionId]) -> Mapping[MessageId, tuple[TranscriptRow, ...]]:
         holder = self._store.holder()
@@ -845,6 +845,11 @@ class SQLiteMessageRepository:
         holder = self._store.holder()
         with _refusals(holder, session_id):
             return stored_reads.transcript_cursor_state(holder, session_id, int(through_id), [str(s) for s in lineage_ids])
+
+    def transcript_append_fence(self, session_id: SessionId, previous, after):
+        holder = self._store.holder()
+        with _refusals(holder, session_id):
+            return stored_reads.transcript_append_fence(holder, session_id, previous, after)
 
     def transcript_token(self, lineage_ids: Sequence[SessionId]) -> Optional[str]:
         holder = self._store.holder()

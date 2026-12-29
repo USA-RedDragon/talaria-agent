@@ -30,6 +30,15 @@ reads), `projection`, `redaction` (including commentary), `encode` (including
 fit checks), and `compression` (cache packing and unpacking). Routing, other
 store work and bookkeeping can leave a residual. Absent counters are zero.
 
+A frame miss can still reuse `rows_reused` rows. A pinned single-segment latest
+walk keeps movable row fragments within the existing page budget. After up to
+64 appends the pager verifies the store revisions, new IDs and slots, the old
+boundary group and the display policy, then refits the requested page with its
+normal tool groups and byte limit. `rows_encoded` counts newly serialized
+output rows, not the boundary check. The full result still has to be materialized
+for the caller. Rotations, mixed handoff pages, unpaired tool results and
+unproven changes fall back to the regular pager.
+
 Each row contains `cpu_ns`, `wall_ns`, and `count`. CPU is measured on the thread
 executing the work and is exclusive of nested measured spans. Completed spans
 are counted in the window when they close; a long phase can therefore charge

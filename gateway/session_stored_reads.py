@@ -192,7 +192,7 @@ def _earlier_occurrences(store, prior, lineage, candidates):
     return shown_occurrences(message for messages in handoff_rows(store, ids, lineage).values() for message in messages)
 
 
-def _segment_window(store, segment, latest, after, count):
+def _segment_window(store, segment, latest, after, count, slots=None):
     """One segment, keyset-paged on its display index (position = ``display_order``): only the page's rows
     are read, in one read transaction (the cursor's slot, the page and its durable ids see one
     generation). The keyset starts at the cursor message's current slot; read oldest first, a re-written
@@ -207,6 +207,8 @@ def _segment_window(store, segment, latest, after, count):
     page = store.messages.transcript_segment_page(
         segment, latest=latest, after=None if after is None else tuple(after[:2]), count=count,
         inclusive=after is not None and len(after) > 2)
+    if slots is not None:
+        slots.append(page.raw_count)
     rows = [paged.message.as_openai_message() for paged in page.messages]
     keys = [(paged.position, int(paged.durable_id)) for paged in page.messages]
     return rows, keys, page.full, page.edge, page.start
@@ -242,7 +244,7 @@ def _whole_lineage(store, target, lineage, *, max_messages=None):
 
 
 @measure('decode')
-def _window(store, target, latest, after, count, lineage, whole=None, load_lineage=None):
+def _window(store, target, latest, after, count, lineage, whole=None, load_lineage=None, slots=None):
     """``(rows, keys, more beyond, edge key, segments read, earlier)``: up to *count* display rows past *after* (from
     it when the key has a third part) in reading order, in display order (see ``_segment_window`` for the
     edge key). *lineage*: the segments the transcript displays (a conversation's resume lineage, a
@@ -260,7 +262,7 @@ def _window(store, target, latest, after, count, lineage, whole=None, load_linea
                 return rows, keys, False, keys[-1] if keys else None, lineage, lambda _: set()
         *window, prior = _lineage_window(store, target, latest, after, count, lineage, load_lineage)
         return (*window, lineage, lambda candidates: _earlier_occurrences(store, prior, lineage, candidates))
-    *window, start = _segment_window(store, target, latest, after, count)
+    *window, start = _segment_window(store, target, latest, after, count, slots)
     return (*window, [target], lambda candidates: set() if start is None else shown_occurrences(
         row.as_wire_row() for row in store.messages.transcript_handoffs_shown_before(
             target, start, [(message.get('message_uid'), message.get('content')) for message in candidates])))
@@ -411,7 +413,7 @@ def _entries(rows, handoffs, chosen):
 
 
 def read_page(store, target, order, after, limit, *, profile_home, inline_images=False, lineage=None, whole=None,
-              tool_details=0, tail=None, load_lineage=None, page_scrubs=None, policy_retry=True):
+              tool_details=0, tail=None, load_lineage=None, page_scrubs=None, policy_retry=True, shift_cache=None, suffix=None):
     """``(projected rows, next key, through)`` of one page, the rows in display order either way;
     *through* is the highest stored row id the page read. At most *limit* rows, handoff rows included,
     plus the tool results that stay with their call. A window whose rows all project to nothing (hidden
@@ -419,13 +421,26 @@ def read_page(store, target, order, after, limit, *, profile_home, inline_images
     when None."""
     from gateway.session_controls import display_projection
     latest = order == 'latest'
-    count = limit + _TOOL_RUN
+    count = suffix or limit + _TOOL_RUN
     lineage = lineage or store.lineage.resume_lineage_ids(target)
     through = 0
     if tail is not None:
         tail.clear()
+    shift = None
+    if shift_cache is not None and (after is None or len(after) == 2):
+        from gateway.session_transcript_window import Shift
+        cache, identity, proof = shift_cache
+        scope = (target, proof, inline_images, tool_details, limit)
+        shift = Shift(cache, identity, scope, profile_home)
+        load = partial(read_page, store, target, order, None, profile_home=profile_home,
+                       inline_images=inline_images, lineage=lineage, whole=False,
+                       tool_details=tool_details, page_scrubs=page_scrubs)
+        if (result := shift.replay(store, target, after, limit, count, tail, load)) is not None:
+            return result
     while True:
-        rows, keys, beyond, edge, segments, earlier = _window(store, target, latest, after, count, lineage, whole, load_lineage)
+        slots = [] if shift or suffix else None
+        rows, keys, beyond, edge, segments, earlier = _window(
+            store, target, latest, after, count, lineage, whole, load_lineage, slots)
         with measure('sql'):
             handoffs = page_handoffs(store, rows, segments, earlier)
         items = _items(rows, keys, handoffs, latest, after)
@@ -491,9 +506,19 @@ def read_page(store, target, order, after, limit, *, profile_home, inline_images
             next_key = (edge if beyond else None) if latest else (edge if edge is not None else after)
             more = beyond
         if projected or not more:
+            if slots == [len(rows)] and not any(handoffs) and taken:
+                from gateway.session_transcript_window import fragments
+                parts = fragments(rows[-taken:], keys[-taken:], projected)
+                if suffix:
+                    tail['parts'] = parts
+                elif shift:
+                    shift.capture(tail, parts, not more)
             if tail is not None:
                 tail['at_end'] = not more
             return projected, next_key, through
+        if suffix:
+            return [], None, 0
+        shift = None
         after = next_key
 
 
@@ -551,8 +576,14 @@ def _poll(store, target, lineage, order, held, limit, *, lineage_cache=None, **p
                         return cache.lineage(cache_id, proof, load, consistent)
 
                     options = {**page, 'load_lineage': load_lineage}
+                if (not whole and len(lineage) == 1 and order == 'latest' and lineage_cache is not None
+                        and consistent.pinned and hasattr(store.messages, 'transcript_append_fence')
+                        and page.get('tail') is not None and 'page_scrubs' in page and limit > 1):
+                    options = {**page, 'shift_cache': lineage_cache}
                 result = _read(store, target, lineage, order, held, limit, whole, options)
                 if consistent():
+                    if publish := (page.get('tail') or {}).pop('publish', None):
+                        publish()
                     return result
                 if not consistent.pinned and attempt:
                     return _unproven(store, target, lineage, order, limit, result, whole, page)

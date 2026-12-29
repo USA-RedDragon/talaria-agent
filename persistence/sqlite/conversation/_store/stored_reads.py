@@ -184,6 +184,41 @@ def transcript_token(holder: StoreHolder, lineage_ids: list[str]) -> Optional[st
 
 
 @measure('sql')
+def transcript_append_fence(holder, segment, previous, after):
+    """Within a pinned transcript snapshot, prove that every listing tick is a new trailing slot.
+
+    A move, replacement, delete or visibility change would spend a tick without adding a new id.
+    Content and order rewrites have their own revision. Only reuse when the cursor still names
+    the same slot and the complete trigger set remained installed since the original read.
+    """
+    with holder._read_ctx() as conn:
+        if after is not None and _transcript_cursor_slot(conn, segment, after[1]) != after[0]:
+            return None, None
+        stamp = conn.execute(
+            "SELECT (SELECT schema_version FROM pragma_schema_version), s.transcript_revision, r.revision,"
+            " (SELECT MAX(id) FROM messages WHERE session_id=s.id),"
+            " (SELECT MAX(display_order) FROM messages WHERE session_id=s.id AND (active=1 OR compacted=1))"
+            " FROM sessions s JOIN session_listing_revisions r ON r.session_id=s.id WHERE s.id=?"
+            " AND (SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name IN"
+            f" ({_placeholders(_TRANSCRIPT_TOKEN_TRIGGERS)}))=?",
+            (segment, *_TRANSCRIPT_TOKEN_TRIGGERS, len(_TRANSCRIPT_TOKEN_TRIGGERS))).fetchone()
+        if stamp is None or None in tuple(stamp):
+            return None, None
+        stamp = tuple(stamp)
+        if stamp == previous:
+            return stamp, 0
+        if previous is not None and stamp[:2] == previous[:2]:
+            growth = stamp[2] - previous[2]
+            if 0 < growth <= 64:
+                suffix = conn.execute(
+                    "SELECT display_order FROM messages WHERE session_id=? AND id>? AND active=1"
+                    " AND display_order>? ORDER BY id LIMIT 65", (segment, previous[3], previous[4])).fetchall()
+                if len(suffix) == growth and len({row[0] for row in suffix}) == growth:
+                    return stamp, growth
+        return stamp, None
+
+
+@measure('sql')
 def transcript_display_index_complete(holder: StoreHolder, segment: str) -> bool:
     """Whether every displayed row of *segment* has its display slot (``_ensure_display_order``'s check, read
     only, on the caller's ``transcript_read_snapshot`` when one is open). A store without the display columns
@@ -280,7 +315,7 @@ def segment_page_messages(holder: StoreHolder, segment: str, *, latest: bool, af
         if message["_row_id"] not in context]
     edge = None if not raw else keys[raw[0]["id"] if latest else raw[-1]["id"]]
     start = min((row["display_order"] for row in raw), default=None)
-    return [(message, keys[message["_row_id"]]) for message in messages], len(raw) == count, edge, start
+    return [(message, keys[message["_row_id"]]) for message in messages], len(raw) == count, edge, start, len(raw)
 
 
 def _transcript_cursor_slot(conn, segment: str, durable: int) -> Optional[int]:
