@@ -14,6 +14,7 @@ from session_rules.turns import (
 from session_rules.authorship import settle as settle_authorship
 from persistence.sqlite._state.common import _ended_by_compression, _json_or
 from persistence.sqlite._holder import StoreHolder
+from persistence.conversation.search_budget import current_search
 from persistence.sqlite._schema_ddl import (
     _MERGE_DISPLAY_META, _RESET_END_REASONS, _RESET_END_REASONS_SQL, _legacy_reset_child_sql, _sql_json_extract,
 )
@@ -1597,6 +1598,13 @@ def find_pr_url_messages(holder: StoreHolder, session_ids: list[str]) -> list[di
             chunk)]
 
 
+_RECALL_COLUMNS = """id, role, timestamp, tool_name, tool_call_id, active, compacted, display_kind,
+    CASE WHEN role = 'tool' AND id <> :anchor THEN NULL
+         WHEN length(CAST(content AS BLOB)) > 1048576 THEN '[Large message omitted; scroll to its id to read it.]'
+         ELSE content END AS content,
+    CASE WHEN length(CAST(tool_calls AS BLOB)) <= 1048576 THEN tool_calls END AS tool_calls"""
+
+
 def get_messages_around(holder: StoreHolder, session_id: str, around_message_id: int, window: int = 5) -> dict[str, Any]:
     """Up to *window* messages either side of an anchor id (ascending). ``messages_before``/``_after`` count
     strictly around the anchor (fewer than *window* = session boundary). Empty for a foreign anchor."""
@@ -1605,12 +1613,14 @@ def get_messages_around(holder: StoreHolder, session_id: str, around_message_id:
         if not conn.execute("SELECT 1 FROM messages WHERE id = ? AND session_id = ? LIMIT 1",
                             (around_message_id, session_id)).fetchone():
             return {"window": [], "messages_before": 0, "messages_after": 0}
+        fields = "*" if current_search.get() is None else _RECALL_COLUMNS
+        bounds = {"sid": session_id, "anchor": around_message_id, "size": window}
         before_rows = conn.execute(
-            "SELECT * FROM messages WHERE session_id = ? AND id <= ? ORDER BY id DESC LIMIT ?",
-            (session_id, around_message_id, window + 1)).fetchall()
+            f"SELECT {fields} FROM messages WHERE session_id = :sid AND id <= :anchor ORDER BY id DESC LIMIT :size + 1",
+            bounds).fetchall()
         after_rows = conn.execute(
-            "SELECT * FROM messages WHERE session_id = ? AND id > ? ORDER BY id ASC LIMIT ?",
-            (session_id, around_message_id, window)).fetchall()
+            f"SELECT {fields} FROM messages WHERE session_id = :sid AND id > :anchor ORDER BY id ASC LIMIT :size",
+            bounds).fetchall()
     window_msgs = [_row_to_message_dict(holder, r, warn_context="get_messages_around", summary_flag=False)
                    for r in (*reversed(before_rows), *after_rows)]
     # before_rows includes the anchor itself.

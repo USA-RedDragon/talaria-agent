@@ -151,3 +151,67 @@ class TestLongQueries:
         self._seed(db)
         res = _search(db, "Thor AND adrenotools", current="cur")
         assert res["count"] == 0
+
+
+@pytest.mark.parametrize("sort,expected", [("oldest", ["one", "two"]), ("newest", ["two", "one"])])
+def test_tool_scan_expiry_keeps_verified_index_hits(db, monkeypatch, sort, expected):
+    import tools.session_search_tool as tool
+
+    query = "SEV-1 tracker 12/22 - 12/28 filter_ok Start Date"
+    for sid in ("one", "two", "wrong"):
+        create_session(db, sid, source="local")
+        text = query.replace("filter_ok", "filter ok") if sid == "wrong" else query
+        append_message(db, sid, role="tool", content=text, tool_name="terminal")
+    monkeypatch.setattr(tool, "_TOOL_SCAN_SECONDS", 0, raising=False)
+    res = _search(db, query, role_filter="tool", sort=sort, limit=2)
+    assert [r["session_id"] for r in res["results"]] == expected
+    assert res["partial"] and "tool" in res["note"]
+
+
+def test_cancelled_search_stops_before_reading(db):
+    from tools.interrupt import set_interrupt
+
+    set_interrupt(True)
+    try:
+        result = _search(db, "missing", role_filter="tool")
+    finally:
+        set_interrupt(False)
+    assert not result["success"] and "cancel" in result["error"].lower()
+
+
+def test_date_range_separator_does_not_break_word_search(db):
+    create_session(db, "notes", source="local")
+    query = "SEV-1 tracker 12/22 - 12/28 filter_ok Start Date"
+    append_message(db, "notes", role="assistant", content=query)
+    result = _search(db, query, role_filter="assistant,tool")
+    assert [hit["session_id"] for hit in result["results"]] == ["notes"]
+
+
+def test_hard_deadline_includes_title_lookup(db, monkeypatch):
+    import threading
+    import tools.session_search_tool as tool
+
+    release = threading.Event()
+    done = threading.Event()
+
+    def blocked(*args):
+        release.wait(2)
+        done.set()
+
+    monkeypatch.setattr(tool, "_title_match_result", blocked)
+    monkeypatch.setattr(tool, "_HARD_SECONDS", 0.2, raising=False)
+    try:
+        result = _search(db, "missing")
+        assert not done.is_set()
+        assert result["partial"] and not result["results"]
+    finally:
+        release.set()
+        assert done.wait(2)
+
+
+def test_discovery_omits_oversized_tool_body_before_redaction(db):
+    create_session(db, "one", source="local")
+    append_message(db, "one", role="tool", content="largeneedle " + "z" * 2_000_000, tool_name="terminal")
+    result = _search(db, "largeneedle", role_filter="tool")
+    anchor = result["results"][0]["messages"][0]
+    assert "omitted" in anchor["content"] and "largeneedle" not in anchor["content"]

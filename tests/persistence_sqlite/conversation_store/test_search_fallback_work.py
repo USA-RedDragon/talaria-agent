@@ -129,3 +129,30 @@ def test_tool_substring_search_skips_ineligible_payloads(search_store):
     ]
     print(f"tool substring search: {vm_steps} SQLite VM steps (rounded to 100)")
     assert 0 < vm_steps < 12_000
+
+
+def test_interrupted_tool_scan_returns_completed_rows_and_releases_reader(search_store):
+    import time
+    from persistence.conversation.search_budget import SearchBudget, current_search
+
+    db = search_store
+    db._write_sql(
+        "INSERT INTO messages(session_id, role, content, timestamp) VALUES ('visible', 'tool', ?, ?)",
+        [("unrelated", i) for i in range(1000)] + [("needle", 1000)] * 3, many=True)
+    with db._read_ctx() as conn:
+        conn.execute("SELECT id FROM messages LIMIT 1").fetchone()
+    ticks = 0
+
+    def cancel():
+        nonlocal ticks
+        ticks += 1
+        return ticks >= 12
+
+    budget = SearchBudget(time.monotonic() + 30, 30, cancel)
+    token = current_search.set(budget)
+    try:
+        hits = search_messages(db, "needle", role_filter=["tool"], fields=("id",))
+    finally:
+        current_search.reset(token)
+    assert budget.partial and hits == [{"id": 1003}, {"id": 1002}]
+    assert len(search_messages(db, "unrelated", role_filter=["tool"], fields=("id",))) == 20

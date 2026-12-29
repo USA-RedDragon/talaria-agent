@@ -7,6 +7,7 @@ import sqlite3
 import time
 from dataclasses import dataclass
 from typing import Any, Collection, Optional
+from persistence.conversation.search_budget import current_search
 from persistence.sqlite._state.trash import not_trashed_sql
 from persistence.sqlite._state.common import fts_rebuild_admission
 from persistence.sqlite._state.errors import _DISK_IO_ERROR_MARKER
@@ -525,6 +526,33 @@ def _attribute_ranked_corruption(
     return exc
 
 
+def _read_matches(conn: sqlite3.Connection, sql: str, params: list, *, until: float | None = None):
+    budget = current_search.get()
+    if budget is None:
+        return conn.execute(sql, params).fetchall()
+
+    cutoff = budget.deadline - 0.75
+    if until is not None:
+        cutoff = min(until, cutoff)
+
+    def stop():
+        return budget.stopped() or time.monotonic() >= cutoff
+
+    rows = []
+    if not stop():
+        conn.set_progress_handler(stop, 256)
+        try:
+            rows.extend(conn.execute(sql, params))
+            return rows
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_INTERRUPT or not stop():
+                raise
+        finally:
+            conn.set_progress_handler(None, 0)
+    budget.partial = True
+    return rows
+
+
 def _fts_match_read(holder: StoreHolder, table: str, match_query: str, order_by_sql: str, **kwargs) -> list[dict[str, Any]]:
     """One MATCH read whose corruption error is attributed inside ``_read_retrying_ioerr``'s callback,
     before the storage-health latch sees it (see ``_attribute_ranked_corruption``). A probe IOERR that
@@ -533,7 +561,7 @@ def _fts_match_read(holder: StoreHolder, table: str, match_query: str, order_by_
 
     def read(conn: sqlite3.Connection) -> list[sqlite3.Row]:
         try:
-            return conn.execute(sql, params).fetchall()
+            return _read_matches(conn, sql, params)
         except sqlite3.OperationalError:
             raise
         except sqlite3.DatabaseError as exc:
@@ -594,10 +622,10 @@ def _match_rows(holder: StoreHolder, table: str, match_query: str, order_by_sql:
 def _like_rows(holder: StoreHolder, where: list[str], params: list, *, order_by: str, limit_sql: str) -> list[dict[str, Any]]:
     """Canonical-table LIKE scan; ``params[0]`` is the snippet anchor term."""
     sql = _search_select_sql(_LIKE_SNIPPET_SQL, "messages m", where, order_by, limit_sql)
-    return [dict(row) for row in holder._read_all(sql, params)]
+    return [dict(row) for row in holder._read_retrying_ioerr(lambda conn: _read_matches(conn, sql, params))]
 
 
-def _compile_like_boolean_query(query: str) -> tuple[str, list[Any], Optional[str]]:
+def _compile_like_boolean_query(query: str) -> tuple[str, list[Any], Optional[str], str]:
     """Compile the supported FTS boolean subset into LIKE predicates: terms within an OR
     group are ANDed (FTS5's implicit conjunction) and ``NOT`` negates the next term."""
     groups: list[list[tuple[str, bool]]] = [[]]
@@ -620,11 +648,16 @@ def _compile_like_boolean_query(query: str) -> tuple[str, list[Any], Optional[st
             negate_next = False
 
     compiled_groups: list[str] = []
+    candidates: list[str] = []
     params: list[Any] = []
     snippet_term: Optional[str] = None
     for group in groups:
         if not group or not any(not negated for _, negated in group):
             continue
+        words = ['"' + term.replace('"', '""') + '"' for term, negated in group
+                 if not negated and re.search(r"[^\W_]", term)]
+        if words:
+            candidates.append(" AND ".join(words))
         clauses: list[str] = []
         for term, negated in group:
             clauses.append(f"NOT {_LIKE_COALESCED_COLUMN_SQL}" if negated else _LIKE_COALESCED_COLUMN_SQL)
@@ -632,21 +665,40 @@ def _compile_like_boolean_query(query: str) -> tuple[str, list[Any], Optional[st
             if snippet_term is None and not negated:
                 snippet_term = term
         compiled_groups.append(f"({' AND '.join(clauses)})")
-    return " OR ".join(compiled_groups), params, snippet_term
+    return " OR ".join(compiled_groups), params, snippet_term, " OR ".join(candidates)
 
 
 def _search_messages_like_fallback(
     holder: StoreHolder, query: str, *, limit: int, offset: int, sort: Optional[str], **filters) -> list[dict[str, Any]]:
     """Search full canonical text after role and visibility filters reject ineligible rows."""
-    predicate, like_params, snippet_term = _compile_like_boolean_query(query)
+    predicate, like_params, snippet_term, candidates = _compile_like_boolean_query(query)
     if not predicate or snippet_term is None:
         return []
     where: list[str] = []
     params: list = []
     _search_filter_clauses(where, params, like_predicate=predicate, **filters)
     order = "ASC" if isinstance(sort, str) and sort.strip().lower() == "oldest" else "DESC"
-    return _like_rows(holder, where, [snippet_term, *params, *like_params, limit, offset],
-                       order_by=f"ORDER BY m.timestamp {order}, m.id {order}", limit_sql="LIMIT ? OFFSET ?")
+    ordering = f"ORDER BY m.timestamp {order}, m.id {order}"
+    args = [snippet_term, *params, *like_params, limit, offset]
+    budget = current_search.get()
+    if budget is None or filters["role_filter"] != ["tool"] or offset or limit <= 0:
+        return _like_rows(holder, where, args, order_by=ordering, limit_sql="LIMIT ? OFFSET ?")
+
+    def read(conn):
+        until = time.monotonic() + budget.scan_seconds
+        sql = _search_select_sql(_LIKE_SNIPPET_SQL, "messages m", where, ordering, "LIMIT ? OFFSET ?")
+        rows = _read_matches(conn, sql, args, until=until)
+        if (len(rows) == limit or time.monotonic() < until or budget.stopped() or not candidates
+                or not holder._fts_enabled or holder._fts_stale):
+            return rows
+        indexed = _search_select_sql(
+            _LIKE_SNIPPET_SQL, "messages_fts JOIN messages m ON m.id = messages_fts.rowid",
+            ["messages_fts MATCH ?", *where], ordering, "LIMIT ? OFFSET ?")
+        hits = _read_matches(conn, indexed, [snippet_term, candidates, *args[1:]])
+        by_id = {row["id"]: row for row in (*rows, *hits)}
+        return sorted(by_id.values(), key=lambda row: (row["timestamp"], row["id"]), reverse=order == "DESC")[:limit]
+
+    return [dict(row) for row in _in_one_read(holder, read)]
 
 
 def _refresh_fts_stale_state(holder: StoreHolder) -> None:
@@ -759,6 +811,10 @@ def _search_messages_impl(
     if role_filter and "tool" in role_filter:
         matches = _search_messages_like_fallback(holder, query, limit=limit, offset=offset, sort=sort, **filters)
         return _finalize_search_matches(holder, matches, result_fields=result_fields)
+    if current_search.get() is not None:
+        query = re.sub(r'"[^"]*"|(?<!\S)-+(?!\S)', lambda m: m[0] if m[0].startswith('"') else ' ', query).strip()
+        if not query:
+            return []
     _refresh_fts_stale_state(holder)
     if holder._fts_stale:
         return _search_messages_stale(holder, query, limit, offset, sort, filters, result_fields, or_relax)

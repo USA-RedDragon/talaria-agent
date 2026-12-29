@@ -14,7 +14,9 @@ import heapq
 import json
 import logging
 import re
+import threading
 import time
+from functools import partial
 from contextlib import ExitStack
 from itertools import islice, zip_longest
 from pathlib import Path
@@ -26,6 +28,8 @@ from hermes_time import safe_strftime
 from persistence import MessageId, RowVisibility
 from persistence.conversation.messages import MessageRecord, MessageStorageState, TranscriptRead, TranscriptRow, TranscriptView
 from persistence.conversation.search import SearchHit, SearchSort
+from persistence.conversation.search_budget import SearchBudget, current_search
+from tools.interrupt import is_interrupted, is_thread_interrupted
 from persistence.conversation.sessions import BOUNDARY_END_REASONS, RecentBrowseQuery, SessionRecord
 from persistence.sqlite._state.common import _PREVIEW_MAX_CHARS
 
@@ -68,6 +72,9 @@ _RESUME_HINT = ("To resume one: `hermes --resume <session_id>`; it opens the lat
 # FTS rows scanned before dedup-by-lineage — well above the distinct sessions a query
 # returns, so interactive matches buried under cron hits survive the demotion pass.
 _DISCOVER_SCAN_LIMIT = 300
+_TOOL_SCAN_SECONDS = 0.12
+_SEARCH_SECONDS = 3.0
+_HARD_SECONDS = 4.0
 # exclude_session_ids: ids already inspected this task; capped so a runaway list can't fan out lineage walks.
 _EXCLUDE_SESSION_IDS_CAP = 20
 # Relative time bounds: "7d" / "24h" / "2w" = now minus N hours/days/weeks.
@@ -131,13 +138,18 @@ def _is_compaction_summary(content: str) -> bool:
     return bool(content) and content.lstrip().startswith(_COMPACTION_PREFIXES)
 
 
+def _search_stopped() -> bool:
+    budget = current_search.get()
+    return budget is not None and budget.stopped()
+
+
 def _resolve_to_parent(persistence, session_id: str) -> tuple[str, bool]:
     """Walk parent_session_id to the root -> ``(root_id, has_compression_hop)``; the flag
     separates a compression-split lineage (parent summarised away) from a delegation
     lineage (child still visible to the parent)."""
     visited: set[str] = set()
     cur, has_compression = session_id, False
-    while cur and cur not in visited:
+    while cur and cur not in visited and not _search_stopped():
         visited.add(cur)
         s = _get_session_meta(persistence, cur)
         has_compression = has_compression or (s is not None and s.end_reason == "compression")
@@ -453,7 +465,7 @@ def _title_match_result(persistence, query: str, current_lineage_root: Optional[
                           "get_session failed for title match %s", session_id)
     if session_meta is not None and session_meta.source in _HIDDEN_SESSION_SOURCES:
         return None
-    messages = _quiet(lambda: persistence.messages.read_transcript(session_id), (),
+    messages = _quiet(lambda: persistence.messages.read_transcript(session_id, TranscriptRead(limit=5)), (),
                       "get_messages failed for title match %s", session_id)
     anchor_id = messages[0].id if messages else None
     view = None if anchor_id is None else _quiet(
@@ -534,9 +546,12 @@ def _derived_snippet(fts_snippet: Any, anchor: Optional[MessageRecord]) -> str:
 
 def _hydrate_hit(persistence, lineage_root: str, hit: SearchHit, result_detail: str) -> Optional[dict[str, Any]]:
     """Discovery result from a surviving FTS row; None (dropped) if the view can't load."""
+    if _search_stopped():
+        return None
     hit_sid, msg_id = hit.session_id or lineage_root, hit.message_id
     try:
-        view = persistence.messages.read_anchored_view(hit_sid, msg_id, window=5, bookend=3)
+        view = persistence.messages.read_anchored_view(hit_sid, msg_id, window=5,
+                                                       bookend=3 if result_detail == "full" else 0)
     except Exception as e:
         logging.warning("get_anchored_view failed for %s/%s: %s", hit_sid, msg_id, e, exc_info=True)
         return None
@@ -568,6 +583,8 @@ def _search_rows(persistence, query: str, role_filter: Optional[list[str]], scan
     A tool role sends a search down the stored-row substring route, which can't read structured content (an image
     turn's caption), so conversation roles search the word index separately. A date sort merges the two legs by
     timestamp; relevance (no score shared across the two routes) interleaves them."""
+    if _search_stopped():
+        return []
     roles = role_filter or ["user", "assistant"]
     groups = [g for g in ([r for r in roles if r != "tool"], [r for r in roles if r == "tool"]) if g]
     order = SearchSort(sort) if sort else SearchSort.RELEVANCE
@@ -635,7 +652,7 @@ def _discover(persistence, query: str, role_filter: Optional[list[str]], limit: 
         a running delegation child stays excluded."""
         nonlocal hidden_rows
         for r in rows:
-            if len(seen_sessions) >= limit:
+            if len(seen_sessions) >= limit or _search_stopped():
                 break
             raw_sid, resolved_sid = r.session_id, _resolve_lineage(persistence, r.session_id)
             if raw_sid in excluded_roots or resolved_sid in excluded_roots:
@@ -690,7 +707,7 @@ def _discover(persistence, query: str, role_filter: Optional[list[str]], limit: 
     # Fill the remaining slots with sessions matching ANY word, best BM25 first; sessions that matched every
     # word keep their place at the front.
     any_term = None
-    if len(seen_sessions) < limit and relaxed_from is None:
+    if len(seen_sessions) < limit and relaxed_from is None and not _search_stopped():
         # An explicit AND / OR / NOT is the user's own logic: never relaxed.
         any_term = None if re.search(r"\b(?:AND|OR|NOT)\b", query) else _quiet(
             lambda: persistence.search.any_term_query(query), None, "any-term rewrite failed")
@@ -706,6 +723,8 @@ def _discover(persistence, query: str, role_filter: Optional[list[str]], limit: 
             "phrases, exclude with NOT, or prefix-match with `deploy*`."
             + (f" {_live_skipped_text(live_skipped)}" if live_skipped else "")))
     for lineage_root, hit in seen_sessions.items():
+        if _search_stopped():
+            break
         if hit is None:
             continue
         # Adaptive: only the top-ranked result is fully hydrated.
@@ -795,6 +814,8 @@ def _search_session(persistence, session_id: str, query: str, role_filter: Optio
     # compression continuation or another caller would lose it: add each other session's left-live rows.
     seen_ids = {r.message_id for r in (*own, *raw_results)}
     for sid in others if len(own) < limit else ():
+        if _search_stopped():
+            break
         archived = _quiet(lambda sid=sid: _search(limit, compacted_in_session=sid), (),
                           "left-live search failed for %s", sid)
         raw_results = (*raw_results, *(r for r in archived if r.message_id not in seen_ids))
@@ -803,7 +824,7 @@ def _search_session(persistence, session_id: str, query: str, role_filter: Optio
         raw_results = sorted(raw_results, key=lambda hit: (hit.timestamp or 0.0, hit.message_id), reverse=sort == "newest")
     hits, live_skipped = list(own), 0
     for r in raw_results:
-        if len(hits) >= limit:
+        if len(hits) >= limit or _search_stopped():
             break
         if current_session_id and _anchor_in_live_context(
                 persistence, _get_message_storage_state(persistence, r.message_id), r.session_id, current_session_id):
@@ -1102,6 +1123,39 @@ def session_search(query: str = "", role_filter: str | None = None, limit: int |
                    persistence=None) -> str:
     """Run session search through the ``persistence`` handle, or a reader over ``db``'s file without one, closing
     stores opened here. Positional order is frozen for old callers; new parameters are appended after ``detail``."""
+    from agent.deadline import run_bounded_sync
+
+    perform = partial(_run_search, query, role_filter, limit, db, current_session_id, session_id, around_message_id,
+                      window, sort, profile, detail, after, before, exclude_session_ids, persistence)
+    if not isinstance(query, str) or not query.strip() or (session_id and around_message_id is not None):
+        return perform()
+    if is_interrupted():
+        return tool_error("Search cancelled", success=False)
+    caller = threading.get_ident()
+    budget = SearchBudget(time.monotonic() + _SEARCH_SECONDS, _TOOL_SCAN_SECONDS,
+                          lambda: is_thread_interrupted(caller) or is_interrupted())
+    token = current_search.set(budget)
+    try:
+        outcome = run_bounded_sync(perform, _HARD_SECONDS, label="session_search")
+    finally:
+        current_search.reset(token)
+    if is_interrupted():
+        return tool_error("Search cancelled", success=False)
+    if outcome.timed_out:
+        budget.deadline = 0
+        return _ok(mode="discover", query=query, results=[], count=0, partial=True,
+                   note="Search deadline reached. Narrow by session or date and retry.")
+    if budget.partial:
+        payload = json.loads(outcome.value)
+        payload.pop("message", None)
+        payload.update(partial=True, note="Search deadline reached. Results may be incomplete, especially "
+                       "substrings or text beyond indexed tool prefixes. Narrow by session or date.")
+        return json.dumps(payload, ensure_ascii=False)
+    return outcome.value
+
+
+def _run_search(query, role_filter, limit, db, current_session_id, session_id, around_message_id, window,
+                sort, profile, detail, after, before, exclude_session_ids, persistence):
     from hermes_constants import get_hermes_home
     from storage_user_copy import format_session_db_unavailable
     from persistence_assembly import open_persistence_reader

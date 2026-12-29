@@ -576,6 +576,22 @@ class TestFTSExternalContentMigration:
         assert shadow, "sanity: v22 inline FTS must have a content shadow table"
         conn.close()
 
+    def test_tool_search_after_v22_schema_upgrade(self, tmp_path):
+        from persistence.conversation.search_budget import SearchBudget, current_search
+
+        path = tmp_path / "v22.db"
+        self._build_v22_db(path)
+        with StoreHolder(db_path=path) as db:
+            assert db._conn.execute("SELECT version FROM schema_version").fetchone()[0] == SCHEMA_VERSION
+            budget = SearchBudget(time.monotonic() + 10, 0, lambda: False)
+            token = current_search.set(budget)
+            try:
+                hits = search_messages(db, "TOOLBLOB", role_filter=["tool"], fields=("session_id",))
+            finally:
+                current_search.reset(token)
+            assert budget.partial and hits == [{"session_id": "s1"}]
+            assert db.get_meta("fts_storage_version") is None
+
     def test_v22_open_leaves_legacy_untouched_and_advertises(self, tmp_path):
         """Opening a legacy v22 DB must NOT auto-migrate the FTS layout, but
         the main schema_version DOES advance (decoupled) so future non-FTS
