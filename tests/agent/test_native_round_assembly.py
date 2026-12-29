@@ -15,10 +15,10 @@ _FLAG = "TALARIA_NATIVE_ROUND"
 
 
 def _arm(monkeypatch, enabled):
-    if enabled:
-        monkeypatch.setenv(_FLAG, "on")
-    else:
+    if enabled is None:
         monkeypatch.delenv(_FLAG, raising=False)
+    else:
+        monkeypatch.setenv(_FLAG, "on" if enabled else "off")
 
 
 def _packet(agent, rows, *, current=301):
@@ -47,7 +47,7 @@ def test_native_round_uses_fast_exact_usage_prefix_check(monkeypatch):
         else:
             monkeypatch.setenv(_FLAG, mode)
         assert usage_anchor.anchored_context_tokens(rows, anchor, round_cache=cache) == 205350
-        assert bool(calls) == (mode != "on")
+        assert bool(calls) == (mode not in (None, "on"))
         calls.clear()
     rows[1]["tool_calls"][0]["function"]["arguments"] += "changed"
     assert usage_anchor.anchored_context_tokens(rows, anchor, round_cache=cache) is None
@@ -188,11 +188,11 @@ def test_native_assembly_copies_cached_outputs_without_resnapshotting(replay, mo
 
     monkeypatch.setattr(codex_round, "snapshot", count)
     expected = _packet(agent, rows)
-    for enabled in (False, True):
+    for enabled in (False, True, None):
         _arm(monkeypatch, enabled)
         large.clear()
         assert _packet(agent, rows) == expected
-        assert bool(large) is not enabled
+        assert bool(large) is (enabled is False)
 
 
 def test_native_assembly_detaches_plain_tool_schemas_and_falls_back(replay, monkeypatch):
@@ -212,7 +212,7 @@ def test_native_assembly_detaches_plain_tool_schemas_and_falls_back(replay, monk
         return original(value, *args, **kwargs)
 
     monkeypatch.setattr(prompt_caching.copy, "deepcopy", count)
-    for enabled in (False, True):
+    for enabled in (False, True, None):
         _arm(monkeypatch, enabled)
         shared = {"type": "string"}
         agent.tools = [{"name": "fixture", "cache_control": {"type": "ephemeral"},
@@ -222,7 +222,7 @@ def test_native_assembly_detaches_plain_tool_schemas_and_falls_back(replay, monk
         assert clean[0]["parameters"]["a"] is clean[0]["parameters"]["b"]
         clean[0]["parameters"]["a"]["type"] = "number"
         assert shared == {"type": "string"}
-        assert len(calls) == (0 if enabled else 1)
+        assert len(calls) == (1 if enabled is False else 0)
         calls.clear()
     agent.tools[0]["parameters"]["a"] = Box(type="string")
     _, _, clean = _redecorate_prompt_cache_for_provider(agent, [], tools_for_api=agent.tools)

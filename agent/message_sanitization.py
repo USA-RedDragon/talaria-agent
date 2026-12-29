@@ -83,13 +83,16 @@ def _fix_str_field(container: Any, key: Any, fix: Callable[[str], str]) -> bool:
     return True
 
 
-def _sanitize_structure(payload: Any, fix: Callable[[str], str]) -> bool:
+def _sanitize_structure(payload: Any, fix: Callable[[str], str], *, clean_list=None, clean_count=0) -> bool:
     """Apply ``fix`` to every str inside nested dict/list ``payload`` in-place."""
     found = False
     stack = [payload]
     while stack:
         node = stack.pop()
-        items = node.items() if isinstance(node, dict) else enumerate(node) if isinstance(node, list) else ()
+        if clean_count and node is clean_list:
+            items = enumerate(node[clean_count:], clean_count)
+        else:
+            items = node.items() if isinstance(node, dict) else enumerate(node) if isinstance(node, list) else ()
         for key, value in items if type(node) in (dict, list) else list(items):
             if isinstance(value, str):
                 found |= _fix_str_field(node, key, fix)
@@ -167,6 +170,17 @@ def _sanitize_plain_outbound_surrogates(payload: dict) -> None:
                 stack.append(value)
 
 
+def _clean_codex_prefix(agent, field, rows, sanitize):
+    cache = getattr(agent, "_codex_round_cache", None)
+    if (type(cache) is dict and type(rows) is list and len(rows) >= 8
+            and getattr(agent, "provider", None) == "openai-codex"
+            and getattr(agent, "api_mode", None) == "codex_responses"):
+        from agent.codex_round import clean_prefix_length
+
+        return clean_prefix_length(cache, field, rows, sanitize)
+    return 0
+
+
 def sanitize_outbound_kwargs(agent: Any, api_kwargs: dict) -> None:
     """Outbound-request chokepoint for every built kwargs dict (main loop and iteration summary).
 
@@ -180,7 +194,9 @@ def sanitize_outbound_kwargs(agent: Any, api_kwargs: dict) -> None:
             and getattr(agent, "api_mode", None) == "codex_responses"):
         _sanitize_plain_outbound_surrogates(api_kwargs)
     else:
-        _sanitize_structure_surrogates(api_kwargs)
+        rows = api_kwargs.get("input") if type(api_kwargs) is dict else None
+        clean = _clean_codex_prefix(agent, "clean_input", rows, _sanitize_structure_surrogates)
+        _sanitize_structure_surrogates(api_kwargs, clean_list=rows, clean_count=clean)
     if agent._force_ascii_payload:
         # ``tools`` is built from ``agent.tools`` per attempt and usually aliases it; detach
         # before the in-place strip so the retry never rewrites the canonical tool schemas.

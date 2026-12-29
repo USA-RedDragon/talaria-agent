@@ -1235,7 +1235,7 @@ def _redecorate_prompt_cache_for_provider(
     strip_anthropic_cache_control(messages)
     planned_tools = strip_anthropic_tool_cache_control(
         tools_for_api if tools_for_api is not None else getattr(agent, "tools", []),
-        plain_json=(os.environ.get("TALARIA_NATIVE_ROUND") == "on"
+        plain_json=(os.environ.get("TALARIA_NATIVE_ROUND", "on") == "on"
                     and getattr(agent, "api_mode", None) == "codex_responses"
                     and getattr(agent, "provider", None) == "openai-codex"),
     )

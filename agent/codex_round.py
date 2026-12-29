@@ -306,7 +306,7 @@ class RequestPrefix:
     def __init__(self, cache, field, key, rows):
         self.cache, self.field, self.key = cache, field, key
         self.output, self.state, self.start = [], None, 0
-        self.source, self.size = [], 0
+        self.source, self.size, self.text = [], 0, 0
         self._compare = assembly_prefix_matcher()
         prior = cache.get(field)
         events = _PREFIX_EVENTS[field]
@@ -318,28 +318,17 @@ class RequestPrefix:
             elif not all(map(self._compare, prior[1], rows)):
                 phase_cpu.cache_event(events["invalidate_revision"])
             else:
-                _, self.source, self.output, self.state, self.size = prior
+                _, self.source, self.output, self.state, self.size, self.text = prior
                 self.start = len(self.source)
         phase_cpu.cache_event(events["hit" if self.start else "miss"])
-        revision = []
-        for row in rows[self.start : _MAX_ITEMS]:
-            try:
-                saved = snapshot(row)
-                size = self.size + _retained_size(saved)
-            except (TypeError, RecursionError):
-                phase_cpu.cache_event(events["skip_unsupported"])
-                break
-            if size > _MAX_BYTES:
-                phase_cpu.cache_event(events["skip_size"])
-                break
-            revision.append(saved)
-            self.size = size
-        else:
-            if len(rows) > _MAX_ITEMS:
-                phase_cpu.cache_event(events["skip_items"])
+        revision, self.size, self.text, skipped = _bounded_revision(
+            rows, self.start, self.size, self.text, cold=not self.start,
+        )
+        if skipped:
+            phase_cpu.cache_event(events[skipped])
         self.source = self.source + revision
         self.end = len(self.source)
-        self.tail = snapshot(revision) + rows[self.end :]
+        self.tail = _copy_assembly_output(revision) + rows[self.end :]
         if not revision:
             self.cache = None
 
@@ -366,6 +355,7 @@ class RequestPrefix:
             self.output + rendered,
             state,
             self.size,
+            self.text,
         )
 
 
@@ -397,6 +387,23 @@ def _estimate_snapshot(value):
     return saved, structure + getsizeof(saved), text
 
 
+def _bounded_revision(rows, start, size, text, *, cold=False):
+    revision = []
+    for row in rows[start:_MAX_ITEMS]:
+        try:
+            saved, structure, borrowed = _estimate_snapshot(row)
+        except (TypeError, RecursionError):
+            return revision, size, text, "skip_unsupported"
+        if (size + structure > _MAX_BYTES or text + borrowed > _ESTIMATE_TEXT_BYTES
+                or structure + borrowed > _MAX_BYTES
+                or (cold and size + text + structure + borrowed > _MAX_BYTES)):
+            return revision, size, text, "skip_size"
+        revision.append(saved)
+        size += structure
+        text += borrowed
+    return revision, size, text, "skip_items" if len(rows) > _MAX_ITEMS else None
+
+
 def _match_assembly_row(saved, current):
     if saved is current:
         return True
@@ -422,8 +429,26 @@ def _match_assembly_row(saved, current):
     return saved.hex() == current.hex() if kind is float else saved == current
 
 
+def clean_prefix_length(cache, field, rows, sanitize):
+    """Certify only detached plain rows unchanged by this exact sanitizer."""
+    if field not in cache:
+        cache[field] = None
+        return 0
+    previous, size, text = cache[field] or ([], 0, 0)
+    count = len(previous)
+    if count > len(rows) or not all(map(_match_assembly_row, previous, rows)):
+        cache.pop(field, None)
+        return 0
+    revision, size, text, _ = _bounded_revision(rows, count, size, text)
+    if revision and not sanitize(revision):
+        committed = previous + revision
+        cache[field] = committed, size, text
+        return len(committed)
+    return count
+
+
 def assembly_prefix_matcher():
-    return _match_assembly_row if os.environ.get("TALARIA_NATIVE_ROUND") == "on" else matches
+    return _match_assembly_row if os.environ.get("TALARIA_NATIVE_ROUND", "on") == "on" else matches
 
 
 def estimate_messages(cache, messages, *, charge_stale_thinking):
