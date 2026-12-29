@@ -4,6 +4,7 @@ import socket
 import ssl
 import threading
 import time
+from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from statistics import median
 
@@ -920,21 +921,50 @@ def test_incremental_codex_assembly(replay, monkeypatch):
     assert warm == request(agent, rows, current=301)
 
 
-def test_codex_assembly_cpu(replay):
+def test_codex_assembly_reuses_work(replay, monkeypatch):
+    from agent import codex_responses_adapter as adapter
+    from agent import model_metadata, turn_context
+
     agent, _, _ = replay
     rows = compressed_history(agent)
-    times = {True: [], False: []}
     cache = agent._codex_round_cache
-    for i, hot in enumerate([True, False, False, True] * 10):
-        agent._codex_round_cache = cache if hot else None
-        start = time.thread_time_ns()
-        request(agent, rows, current=301)
-        if i >= 4:
-            times[hot].append((time.thread_time_ns() - start) / 1e6)
+    calls = Counter()
+
+    def observe(module, name, stage):
+        original = getattr(module, name)
+
+        def counted(*args, **kwargs):
+            calls[stage] += 1
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, counted)
+
+    observe(turn_context, "stamped_reasoning_tokens", "history projection")
+    observe(model_metadata, "_estimate_message_tokens_cached", "token estimate")
+    observe(adapter, "_replay_tool_call_items", "tool call replay")
+    observe(adapter, "_tool_output_items", "tool result replay")
+    limits = {
+        "history projection": 3,
+        "token estimate": 2,
+        "tool call replay": 1,
+        "tool result replay": 1,
+    }
+
+    def assemble(round_cache):
+        agent._codex_round_cache = round_cache
+        calls.clear()
+        result = request(agent, rows, current=301)
+        return result, calls.copy()
+
+    assemble(cache)
+    for i in range(40):
         rows.extend(tool_round(200 + i))
-    warm, cold = map(median, (times[True], times[False]))
-    print("assembly CPU ms", cold, warm)
-    assert warm < cold * 0.80
+        expected, cold = assemble(None)
+        actual, warm = assemble(cache)
+        assert actual == expected
+        for stage, limit in limits.items():
+            assert cold[stage] >= 150, (stage, cold)
+            assert warm[stage] <= limit, f"Codex assembly redid {stage}: {warm[stage]} > {limit}"
 
 
 @pytest.mark.skipif(
