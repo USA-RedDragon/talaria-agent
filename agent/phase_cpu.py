@@ -2,10 +2,11 @@ import gc
 import sys
 import time
 from contextlib import ExitStack, contextmanager
-from functools import wraps
+from contextvars import Context
+from functools import partial, wraps
 from threading import RLock, current_thread, enumerate as threads, get_native_id, local, main_thread
 from time import monotonic_ns, thread_time_ns
-from types import coroutine
+from types import BuiltinMethodType, FunctionType, MethodType, coroutine
 from weakref import ref
 
 _ENABLED = True
@@ -36,6 +37,43 @@ def native_cpu_ns(tid):
     return None
 
 
+_CALLABLE_LABELS = set()
+
+
+def callable_phase(prefix, fn, args=()):
+    """Bound code identities only; never inspect arguments as text or call user descriptors."""
+    for _ in range(6):
+        kind = type(fn)
+        if kind is partial:
+            fn, args = fn.func, fn.args
+        elif kind is BuiltinMethodType and type(fn.__self__) is Context and fn.__name__ == 'run':
+            if type(args) not in (tuple, list) or not args:
+                break
+            fn, args = args[0], ()
+        elif kind is MethodType:
+            fn = fn.__func__
+        elif kind is FunctionType:
+            if '__wrapped__' in fn.__dict__:
+                fn = fn.__wrapped__
+                continue
+            code = fn.__code__
+            name = code.co_qualname
+            if len(name) > 160 or code.co_filename.startswith('<'):
+                break
+            name = name.replace('.<locals>.', '.').replace('<lambda>', 'lambda')
+            if not name.isascii() or not all(part.isidentifier() for part in name.split('.')):
+                break
+            label = f'{prefix}.{name}'
+            with _REGISTRY_LOCK:
+                if len(_CALLABLE_LABELS) >= 128 and label not in _CALLABLE_LABELS:
+                    break
+                _CALLABLE_LABELS.add(label)
+            return label
+        else:
+            break
+    return prefix
+
+
 def _worker_label(thread):
     if thread is main_thread():
         return None
@@ -53,7 +91,11 @@ def _worker_label(thread):
                               ("(_monitor)", "monitor"), ("(_run)", "runner"), ("(_reader)", "reader")):
             if thread.name.endswith(suffix):
                 return f"gateway.worker.{group}.unscoped"
-    return "gateway.worker.other.unscoped"
+    attrs = vars(thread)
+    target = attrs.get('_target')
+    if target is None:
+        target = vars(type(thread)).get('run')
+    return callable_phase('gateway.worker.other.unscoped', target, attrs.get('_args', ()))
 
 
 def sample_unscoped_workers(workers, clocks=None, seen=None):

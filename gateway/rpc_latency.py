@@ -17,7 +17,7 @@ import threading
 import time
 from typing import Iterator
 
-from agent.phase_cpu import phase
+from agent.phase_cpu import callable_phase, phase
 from session_rules.transcript_metrics import current
 
 logger = logging.getLogger(__name__)
@@ -124,7 +124,9 @@ class ChargingExecutor(concurrent.futures.ThreadPoolExecutor):
         name = charge.worker_phase if charge is not None else None
         if name == 'gateway.rpc.session.transcript.worker' and (read := current.get()) is not None:
             return super().submit(_transcript_job, read, method, name, fn, args, kwargs)
-        return super().submit(_charged, method, name or "gateway.executor.background", fn, args, kwargs)
+        if not name:
+            name = callable_phase('gateway.executor.background', fn, args)
+        return super().submit(_charged, method, name, fn, args, kwargs)
 
 
 def install_executor(loop, *, sample_cpu: bool = True) -> None:

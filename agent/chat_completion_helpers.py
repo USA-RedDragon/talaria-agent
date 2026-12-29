@@ -21,6 +21,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass
+from functools import partial
 from types import SimpleNamespace
 from typing import Any, Dict, Optional
 
@@ -79,7 +80,7 @@ _STREAM_5XX_PROBE_WINDOW_S = 60.0
 def _context_thread_target(callback):
     """Bind a no-argument thread target to the caller's ContextVars."""
     context = contextvars.copy_context()
-    return lambda: context.run(callback)
+    return partial(context.run, callback)
 
 
 def _join_worker_for_relay_teardown(worker, *, label: str) -> None:

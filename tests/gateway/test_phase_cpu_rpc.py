@@ -11,6 +11,45 @@ from gateway import rpc_latency
 from tui_gateway import ws as ws_module
 
 
+@pytest.mark.asyncio
+async def test_background_callable_uses_code_not_arguments_or_mutable_name():
+    def collect(value):
+        return value
+
+    collect.__qualname__ = 'private_name'
+    label = 'gateway.executor.background.test_background_callable_uses_code_not_arguments_or_mutable_name.collect'
+    before = snapshot().get(label, {}).get('count', 0)
+    rpc_latency.install_executor(asyncio.get_running_loop(), sample_cpu=False)
+    assert await asyncio.to_thread(collect, 'private_argument') == 'private_argument'
+    after = snapshot()
+    assert after.get(label, {}).get('count', 0) == before + 1
+    assert not any('private_' in key for key in after)
+
+
+def test_context_worker_names_the_wrapped_request_not_the_phase_wrapper():
+    from agent.chat_completion_helpers import _context_thread_target
+    from agent.phase_cpu import callable_phase, phase_function
+
+    @phase_function('test.job')
+    def job():
+        return 17
+
+    target = _context_thread_target(job)
+    assert target() == 17
+    assert callable_phase('worker', target).endswith('.job')
+
+
+def test_callable_labels_bound_new_names_without_losing_existing_ones(monkeypatch):
+    from agent import phase_cpu
+
+    monkeypatch.setattr(phase_cpu, '_CALLABLE_LABELS', set())
+    label = phase_cpu.callable_phase
+    for n in range(128):
+        assert label(f'group{n}', snapshot) == f'group{n}.snapshot'
+    assert label('overflow', snapshot) == 'overflow'
+    assert label('group0', snapshot) == 'group0.snapshot'
+
+
 class Peer:
     def __init__(self):
         self.requests = asyncio.Queue()
@@ -121,7 +160,11 @@ async def test_detached_jobs_stop_inheriting_finished_request_attribution():
     label = "gateway.rpc.process.list.worker"
     before = snapshot().get(label, {}).get("count", 0)
     background = "gateway.executor.background"
-    old_background = snapshot().get(background, {}).get("count", 0)
+
+    def jobs():
+        return sum(row['count'] for name, row in snapshot().items() if name.startswith(background))
+
+    old_background = jobs()
     active_worker = loop.run_in_executor(None, hold_worker)
     try:
         async with asyncio.timeout(10):
@@ -138,7 +181,7 @@ async def test_detached_jobs_stop_inheriting_finished_request_attribution():
         release.set()
         detached_start.set()
     assert threads == ["accepted", "masked", "detached"]
-    assert snapshot().get(background, {}).get("count", 0) == old_background + 3
+    assert jobs() == old_background + 3
     assert snapshot().get(label, {}).get("count", 0) == before + 1
 
 
