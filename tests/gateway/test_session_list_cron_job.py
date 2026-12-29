@@ -62,7 +62,7 @@ async def test_cron_run_jobs_answers_a_page_in_one_read(tmp_path, monkeypatch):
     def counting():
         reads.append(1)
         with original() as conn:
-            conn.create_function('json_valid', 1, lambda value: decoded.append(value) or 1)
+            conn.create_function('json_valid', 1, lambda value: decoded.append(value) or 1, deterministic=True)
             try:
                 yield conn
             finally:
