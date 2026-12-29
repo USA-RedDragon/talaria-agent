@@ -231,6 +231,29 @@ class TestRecordFileMutationResult:
         )
         assert agent._turn_failed_file_mutations == {}
 
+    def test_landed_write_with_no_pending_failures_needs_no_path_reconciliation(self, tmp_path, monkeypatch):
+        from tools import file_tools_paths
+
+        path = tmp_path / "notes.md"
+        path.write_text("ready", encoding="utf-8")
+        agent = _bare_agent()
+        resolve = file_tools_paths._resolve_path_for_task
+        reconciled = []
+
+        def track_resolution(path, task_id):
+            reconciled.append((path, task_id))
+            return resolve(path, task_id)
+
+        monkeypatch.setattr(file_tools_paths, "_resolve_path_for_task", track_resolution)
+        agent._record_file_mutation_result(
+            "write_file", {"path": "notes.md"}, json.dumps({"bytes_written": 5, "resolved_path": str(path)}),
+            is_error=False, task_id="edit-verifier",
+        )
+
+        assert agent._turn_file_mutation_paths == {str(path)}
+        assert agent._turn_failed_file_mutations == {}
+        assert reconciled == []
+
     def test_footer_omits_file_changed_after_failed_call(self, tmp_path):
         """A file modified after the failed call (terminal redirect, execute_code — no receipt)
         is not reported at turn end; an untouched one still is (#111771)."""

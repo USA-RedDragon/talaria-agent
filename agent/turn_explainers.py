@@ -155,7 +155,7 @@ class TurnExplainersMixin:
                     "tool": tool_name, "error_preview": preview,
                     "identity": identity, "stat": _file_stat_signature(identity),
                 })
-        else:
+        elif state:
             cleared = {
                 _file_mutation_identity(p, task_id)
                 for p in (landed_paths if landed else targets)
