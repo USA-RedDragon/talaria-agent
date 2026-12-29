@@ -10,6 +10,7 @@ module, and every origin-module symbol is read through ``_cc()`` at call time so
 from __future__ import annotations
 
 import logging
+import os
 import re
 from typing import Any, Optional
 
@@ -186,7 +187,16 @@ class ProactivePruneMixin:
             self._warn_reclamation_no_op("prune:tail_only", current_tokens)
             return messages, 0
         _estimate_msg_budget_tokens = _cc()._estimate_msg_budget_tokens
-        before = _prune_budget(messages, round_cache)
+        protect_active = (
+            type(turn_start) is int and 0 <= turn_start < len(messages)
+            and os.environ.get("TALARIA_NATIVE_ROUND") == "on"
+            and type(self) is _cc().ContextCompressor
+            and isinstance(messages[turn_start], dict) and messages[turn_start].get("role") == "user"
+        )
+        protected_only = protect_active and not any(row.get("role") == "tool" for row in messages[:turn_start])
+        before = 0 if protected_only and (
+            cold_cache or not self._proactive_prune_rearm_tokens or self._billed_basis_over_threshold(current_tokens)
+        ) else _prune_budget(messages, round_cache)
         # Under-threshold runway skip is ordinary hysteresis (silent); above it the lockout is the bug.
         if (not cold_cache and before < self._proactive_prune_rearm_tokens
                 and not self._billed_basis_over_threshold(current_tokens)):
@@ -196,6 +206,9 @@ class ProactivePruneMixin:
         if session_db and not (session_id and (self._store_interface() is not None
                                                or callable(getattr(session_db, "archive_and_compact", None)))):
             self._warn_reclamation_no_op("prune:store_cannot_persist", current_tokens)
+            return messages, 0
+        if protected_only:
+            self._warn_reclamation_no_op("prune:nothing_eligible", current_tokens)
             return messages, 0
         # The tail never starts inside one step's parallel results (a count-only tail split the step).
         # Only a boundary ON a tool row splits one; a group that ends right before it is already whole.
@@ -215,9 +228,11 @@ class ProactivePruneMixin:
         if type(round_cache) is dict and round_cache.get("empty_prune") == scan_key:
             self._warn_reclamation_no_op("prune:nothing_eligible", current_tokens)
             return messages, 0
-        pruned_msgs, pruned_count = self._prune_old_tool_results(
+        project = self._prune_old_tool_results
+        bounded = protect_active and getattr(project, "__func__", None) is _cc().ContextCompressor._prune_old_tool_results
+        pruned_msgs, pruned_count = project(
             messages, protect_tail_count=protect_tail, protect_tail_tokens=None, min_prune_chars=self.proactive_prune_min_result_chars,
-            keep_skills=keep_skills,
+            keep_skills=keep_skills, **({"protect_text_from": turn_start} if bounded else {}),
         )
         kept = _keep_running_turn(messages, pruned_msgs, turn_start)
         if kept is None:

@@ -3206,7 +3206,7 @@ class ContextCompressor(
     def _prune_old_tool_results(
         self, messages: list[dict[str, Any]], protect_tail_count: int,
         protect_tail_tokens: int | None = None, min_prune_chars: int = _PRUNE_MIN_CHARS,
-        keep_skills: frozenset[str] = frozenset(),
+        keep_skills: frozenset[str] = frozenset(), *, protect_text_from: int | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
         """Project old tool-result bodies to bounded summaries without rewriting tool-call arguments.
         Returns ``(messages, count)``; token budget (when given) takes priority over the
@@ -3234,6 +3234,7 @@ class ContextCompressor(
         pruned += sum(
             self._demote_tool_result_at(result, i, call_id_to_tool, min_prune_chars, protected_skills)
             for i in range(max(0, prune_boundary))
+            if protect_text_from is None or i < protect_text_from or not isinstance(result[i].get("content"), str)
         )
         # Pass 3: retire image payloads inside the protected tail; re-sent embeds otherwise make
         # compression look ineffective and trip anti-thrash. Newest frames stay live.
