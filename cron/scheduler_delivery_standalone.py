@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
 import contextvars
 import functools
 import logging
@@ -40,7 +41,11 @@ def _standalone_send(
 
     send_timeout = _script._media_scaled_timeout(base_timeout := _delivery._get_standalone_send_timeout(), media_files)
 
+    started = False
+
     async def _send():
+        nonlocal started
+        started = True
         # The bound lives inside the coroutine: the running-loop fallback below closes ``coro``
         # unstarted, and a wait_for wrapper created out here would be left never awaited.
         # notify: the live lane's metadata["notify"] (cron.delivery.notify), so a brief rings either way.
@@ -79,14 +84,18 @@ def _standalone_send(
     # success=True for empty content WITHOUT an API call) — a phantom delivery would result.
     if not content.strip() and not media_files:
         return _warned(f"standalone send skipped (empty text and no media) for {t.where}")
-    coro = _send()
+
+    def _run_send():
+        with contextlib.closing(_send()) as coro:
+            return asyncio.run(coro)
+
     try:
-        return asyncio.run(coro), None
+        return _run_send(), None
     except TimeoutError:
         return _in_flight(send_timeout)
     except RuntimeError as run_err:
-        # asyncio.run() refuses inside a running loop; close the unstarted coro, retry in a thread.
-        coro.close()
+        if started:
+            return _failed(run_err)
         if _sched._interpreter_shutting_down(run_err):
             return _warned(shutdown_msg)
         # The fallback can itself raise (SMTP, result timeout); catch it or remaining targets skip.
@@ -95,7 +104,7 @@ def _standalone_send(
             try:
                 # A fresh thread does NOT inherit the profile ContextVars (home override + secret
                 # scope); run in the active context or the sender reads the default bot token.
-                return pool.submit(contextvars.copy_context().run, asyncio.run, _send()).result(
+                return pool.submit(contextvars.copy_context().run, _run_send).result(
                     timeout=30 + send_timeout - base_timeout), None
             finally:
                 pool.shutdown(wait=False)

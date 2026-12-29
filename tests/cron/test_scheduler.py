@@ -2540,6 +2540,37 @@ class TestMultiTargetDeliveryContinuesOnFailure:
         mock_cfg.platforms = {Platform.EMAIL: pconfig}
         return mock_cfg
 
+    def test_sender_runtime_error_does_not_replay_in_worker(self):
+        with patch("gateway.config.load_gateway_config", return_value=self._email_cfg()), \
+             patch("cron.scheduler.load_config", return_value={"cron": {"wrap_response": False}}), \
+             patch("gateway.outbound.send._send_to_platform", new_callable=AsyncMock) as send:
+            send.side_effect = RuntimeError("lost delivery response")
+            result = _deliver_result({"id": "attempted", "deliver": "email:a@example.com"}, "Report content")
+        assert "lost delivery response" in result
+        send.assert_awaited_once()
+
+    def test_rejected_standalone_worker_leaves_no_unowned_coroutine(self, monkeypatch):
+        import concurrent.futures
+        import inspect
+
+        submit = concurrent.futures.ThreadPoolExecutor.submit
+        rejected = []
+
+        def reject(pool, fn, *args, **kwargs):
+            pool.shutdown()
+            rejected.extend(arg for arg in args if inspect.iscoroutine(arg))
+            return submit(pool, fn, *args, **kwargs)
+
+        async def deliver():
+            return _deliver_result({"id": "rejected", "deliver": "email:a@example.com"}, "Report content")
+
+        monkeypatch.setattr(concurrent.futures.ThreadPoolExecutor, "submit", reject)
+        with patch("gateway.config.load_gateway_config", return_value=self._email_cfg()), \
+             patch("cron.scheduler.load_config", return_value={"cron": {"wrap_response": False}}):
+            result = asyncio.run(deliver())
+        assert "shutting down" in result
+        assert all(inspect.getcoroutinestate(coro) == inspect.CORO_CLOSED for coro in rejected)
+
     def test_first_target_failure_does_not_crash_loop(self):
         """First email target fails in the fallback; the second is still attempted."""
         job = {
