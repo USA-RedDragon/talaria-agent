@@ -361,19 +361,19 @@ def live_stores() -> Iterator[list[Persistence]]:
 
 
 def session_watch_snapshot(path: Path, identity: tuple[int, int], previous: SessionWatchRevision | None,
-                           limit: int) -> SessionWatchRead | None:
+                           limit: int, complete_running: bool = False) -> SessionWatchRead | None:
     from persistence.sqlite import _registry
     from persistence.sqlite._backend import translated
     from persistence.sqlite.housekeeping._session_watch import read_holder_watch
 
     with translated(), _registry.borrow_live_session_db(path, identity) as holder:
         if holder is not None:
-            available, result = read_holder_watch(holder, previous, limit)
+            available, result = read_holder_watch(holder, previous, limit, complete_running=complete_running)
             if available:
                 return result
     with translated(), open_persistence_reader(path, patience_s=0.05) as reader:
         holder = reader._bound_store().holder()
-        return read_holder_watch(holder, previous, limit)[1]
+        return read_holder_watch(holder, previous, limit, complete_running=complete_running)[1]
 
 
 def cron_history_revision(path: Path, job: str) -> tuple | None:

@@ -614,11 +614,16 @@ def _revision_sessions_changed(now: float) -> dict | None:
     from tui_gateway.session_change_watch import RevisionSessionWatch
 
     global _revision_session_watch
-    if _revision_session_watch is not None and _revision_session_watch.signatures is not _change_sigs:
+    complete_running = os.environ.get('TALARIA_REVISION_VIEWS') != 'on'
+    if _revision_session_watch is not None and (
+        _revision_session_watch.signatures is not _change_sigs or _revision_session_watch.complete_running != complete_running
+    ):
         _revision_session_watch.close()
         _revision_session_watch = None
     if _revision_session_watch is None:
-        _revision_session_watch = RevisionSessionWatch(_SESSIONS_CHANGED_ID_CAP, _change_sigs, _session_db_content_sig)
+        _revision_session_watch = RevisionSessionWatch(
+            _SESSIONS_CHANGED_ID_CAP, _change_sigs, _session_db_content_sig, complete_running=complete_running,
+        )
     home = _watcher_home()
     roster_stamp = (home, id(_served_profile_homes), len(_served_profile_homes))
 
@@ -634,21 +639,14 @@ def _broadcast_watched_changes(now: float | None = None) -> None:
     First sighting seeds silently so a gateway boot never fires a refresh storm."""
     from agent.phase_cpu import phase
 
-    global _revision_session_watch
     with phase("gateway.background.change_watcher"):
         now = time.monotonic() if now is None else now
-        revision_views = os.environ.get('TALARIA_REVISION_VIEWS') == 'on'
-        if not revision_views and _revision_session_watch is not None:
-            _revision_session_watch.close()
-            _revision_session_watch = None
-        watches = _CHANGE_WATCHES.items()
-        if revision_views:
-            watches = sorted(watches, key=lambda pair: pair[0] == 'sessions.changed')
+        watches = sorted(_CHANGE_WATCHES.items(), key=lambda pair: pair[0] == 'sessions.changed')
         for event, (interval, sig_fn, payload_fn, *diff_fn) in watches:
             if now - _change_checked_at.get(event, -interval) < interval:
                 continue
             _change_checked_at[event] = now
-            if event == 'sessions.changed' and revision_views:
+            if event == 'sessions.changed':
                 try:
                     payload = _revision_sessions_changed(now)
                     if payload is not None:

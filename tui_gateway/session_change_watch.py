@@ -33,7 +33,9 @@ class _WatchedStore:
 
 
 class RevisionSessionWatch:
-    def __init__(self, cap: int, signatures: dict, legacy_signature: Callable[[Path], tuple | None]) -> None:
+    def __init__(self, cap: int, signatures: dict, legacy_signature: Callable[[Path], tuple | None], *,
+                 complete_running: bool) -> None:
+        self.complete_running = complete_running
         self.signatures = signatures
         self.legacy_signature = legacy_signature
         self.cap = cap
@@ -153,7 +155,7 @@ class RevisionSessionWatch:
         result = None
         if main is not None:
             try:
-                result = session_watch_snapshot(path, main[:2], old if same_file else None, self.cap)
+                result = session_watch_snapshot(path, main[:2], old if same_file else None, self.cap, self.complete_running)
             except StoreContention:
                 if same_file and old is not None:
                     return

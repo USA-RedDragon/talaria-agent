@@ -381,9 +381,9 @@ def test_replaced_store_never_reuses_an_equal_revision(revision_home):
     assert _sessions_events(events) == [{'running': []}]
 
 
-@pytest.mark.parametrize('mode', [None, 'shadow'])
-def test_default_and_shadow_keep_legacy_watcher(watcher_home, monkeypatch, mode):
-    _, store, events = watcher_home
+@pytest.mark.parametrize('mode', [None, 'off', 'shadow'])
+def test_session_watcher_uses_hints_independent_of_picker(watcher_home, monkeypatch, mode):
+    home, store, events = watcher_home
     if mode is None:
         monkeypatch.delenv('TALARIA_REVISION_VIEWS', raising=False)
     else:
@@ -398,8 +398,16 @@ def test_default_and_shadow_keep_legacy_watcher(watcher_home, monkeypatch, mode)
 
     monkeypatch.setattr(server, '_session_db_content_sig', record)
     server._broadcast_watched_changes(now=0.0)
-    assert len(reads) == 1
-    assert _sessions_events(events) == []
+    store.sessions.set_title('one', 'local commit')
+    server._broadcast_watched_changes(now=0.5)
+    assert _sessions_events(events) == [{'session_ids': ['one'], 'running': []}]
+    with closing(sqlite3.connect(store_location(profile_scope(home=home)))) as conn, conn:
+        conn.execute("UPDATE sessions SET title = 'external' WHERE id = 'one'")
+    server._broadcast_watched_changes(now=3.0)
+    assert len(_sessions_events(events)) == 1
+    server._broadcast_watched_changes(now=5.0)
+    assert _sessions_events(events)[1:] == [{'session_ids': ['one'], 'running': []}]
+    assert reads == []
 
 
 def test_bounded_hint_drain_keeps_older_dirty_stores_first(tmp_path):
@@ -492,9 +500,11 @@ def test_busy_external_writer_keeps_exact_reconciliation_baseline(revision_home,
         assert _sessions_events(events) == [{'session_ids': ['one'], 'running': []}]
 
 
-def test_long_admissions_history_omits_unproven_running(revision_home):
+@pytest.mark.parametrize('mode', ['off', 'shadow', 'on'])
+def test_long_admissions_history_reuses_running_until_picker_change(revision_home, monkeypatch, mode):
     from persistence.sqlite.housekeeping._session_watch import read_session_watch
 
+    monkeypatch.setenv('TALARIA_REVISION_VIEWS', mode)
     home, store, events = revision_home
     _warm(store)
     db_path = store_location(profile_scope(home=home))
@@ -508,9 +518,12 @@ def test_long_admissions_history_omits_unproven_running(revision_home):
         ''')
     server._broadcast_watched_changes(now=0.0)
     with closing(sqlite3.connect(db_path)) as conn:
-        baseline = read_session_watch(conn, None, 500)
+        baseline = read_session_watch(conn, None, 500, complete_running=mode != 'on')
         assert baseline is not None
-        store.sessions.set_title('one', 'renamed')
+        if mode == 'on':
+            store.sessions.set_title('one', 'renamed')
+        else:
+            seed_messages(store, 'one', {'role': 'assistant', 'content': 'new'})
         steps = 0
 
         def count_step():
@@ -519,16 +532,18 @@ def test_long_admissions_history_omits_unproven_running(revision_home):
             return 0
 
         conn.set_progress_handler(count_step, 1)
-        changed = read_session_watch(conn, baseline.revision, 500)
+        changed = read_session_watch(conn, baseline.revision, 500, complete_running=mode != 'on')
         conn.set_progress_handler(None, 0)
     assert changed is not None and changed.rows == (('one', 'cli'),)
     assert 0 < steps < 256
     server._broadcast_watched_changes(now=2.0)
-    assert _sessions_events(events) == [{'session_ids': ['one']}]
+    expected = {} if mode == 'on' else {'running': ['one']}
+    assert _sessions_events(events) == [{'session_ids': ['one'], **expected}]
     with closing(sqlite3.connect(db_path)) as conn, conn:
         conn.execute("UPDATE session_admissions SET status = 'terminal' WHERE admission_id = 'admission-1'")
     server._broadcast_watched_changes(now=5.0)
-    assert _sessions_events(events)[1:] == [{'session_ids': []}]
+    expected = {} if mode == 'on' else {'running': []}
+    assert _sessions_events(events)[1:] == [{'session_ids': [], **expected}]
 
 
 def test_late_initial_reconciliation_invalidates_unproven_external_snapshot(revision_home):
