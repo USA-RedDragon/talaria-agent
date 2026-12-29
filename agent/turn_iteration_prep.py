@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Tuple
 
 from agent.display import KawaiiSpinner
 from agent.interrupt_control import interrupt_issuer, interrupted_during_api_call_reason
+from agent.phase_cpu import turn_stage
 from agent.turn_context_compaction import _reanchor
 from agent.turn_truncation import boosted_output_cap
 
@@ -318,6 +319,7 @@ def begin_iteration(
             )
         agent._persist_session(messages, conversation_history)
 
+    turn_stage("turn.other.begin.footprint")
     # A chat tree that grew large, or a drive that runs low: one harness note per crossing (tools/disk_footprint.py).
     try:
         from tools import disk_footprint
@@ -325,6 +327,7 @@ def begin_iteration(
     except Exception:
         logger.debug("disk footprint note failed", exc_info=True)
 
+    turn_stage("turn.other.begin.checkpoint")
     # Reset per-turn checkpoint dedup so each iteration can take one snapshot.
     agent._checkpoint_mgr.new_turn()
 
@@ -358,6 +361,7 @@ def begin_iteration(
 
     # The turn's next model call is the earliest point a model swap approved while the turn ran can land: the
     # tool results are in, no request or tool call is in flight. A failing hook keeps the current model.
+    turn_stage("turn.other.begin.switch")
     _route_switch = getattr(agent, "_route_switch_hook", None)
     if _route_switch is not None:
         try:
@@ -365,6 +369,7 @@ def begin_iteration(
         except Exception:
             logger.debug("route switch hook failed", exc_info=True)
 
+    turn_stage("turn.other.begin.fallback")
     from agent.profile_fallback import restore_when_ready
     restore_when_ready(agent)  # a provider that fell back to its own route is used again as soon as it can serve
 

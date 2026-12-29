@@ -262,6 +262,10 @@ def test_turn_breakdown_closes_with_the_turn(tmp_path, reporting_owner, monkeypa
         parts = published["turn_other"][period]
         assert parts.keys() >= {
             "turn.other.setup", "turn.other.context", "turn.other.prepare",
+            "turn.other.context.history", "turn.other.context.prompt", "turn.other.context.session",
+            "turn.other.context.hooks", "turn.other.context.compaction", "turn.other.context.notes",
+            "turn.other.begin.footprint", "turn.other.begin.checkpoint", "turn.other.begin.switch",
+            "turn.other.begin.fallback",
             "turn.other.api", "turn.other.normalize", "turn.other.text", "turn.other.finish",
         }
         assert not any(k.startswith("turn.other.") for k in published[period])
