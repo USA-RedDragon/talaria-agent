@@ -33,7 +33,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Optional
 
-from agent.phase_cpu import phase_function
+from agent.phase_cpu import phase_function, sample_unscoped_workers
 from gateway import loop_lag, rpc_latency
 
 logger = logging.getLogger(__name__)
@@ -110,6 +110,7 @@ class CpuSampler:
         threads = threading.enumerate()
         names = {t.ident: (t.name, t.native_id) for t in threads if t.ident is not None and t.ident != self._me}
         moved, seen = self._read(names)
+        sample_unscoped_workers(threads, self._last, seen)
         for ident in [i for i in self._last if i not in seen]:
             del self._last[ident]
         self._primed = True

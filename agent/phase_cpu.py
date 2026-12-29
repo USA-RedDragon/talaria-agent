@@ -11,6 +11,7 @@ _LOCAL = local()
 _REGISTRY_LOCK = RLock()
 _LIVE = {}
 _RETIRED = {}
+_SAMPLED_CPU = "_talaria_sampled_cpu_ns"
 _ZERO = (0, 0, 0)
 _GC_NAMES = ("gc.gen0", "gc.gen1", "gc.gen2")
 _GC_TOTALS = {}
@@ -23,17 +24,42 @@ def _merge(target, source):
         target[name] = old_cpu + cpu, old_wall + wall, old_count + count
 
 
-def _worker_label():
-    thread = current_thread()
+def _worker_label(thread):
     if thread is main_thread():
         return None
     for prefix, group in (
         ("ThreadPoolExecutor-", "pool"), ("asyncio_", "asyncio"), ("AnyIO worker", "anyio"),
+        ("compaction-digest", "digest"), ("compress-ctx-timeout", "compression"),
+        ("async-delegate", "delegate"), ("tui-rpc", "tui"), ("device-pipe", "device_pipe"),
+        ("hermes-protected-aux", "aux"), ("rule-extractor-", "rules"), ("proc-poller", "poller"),
         ("tool-call", "tool"), ("deadline-", "deadline"), ("hermes-gateway", "turn"),
     ):
         if thread.name.startswith(prefix):
             return f"gateway.worker.{group}.unscoped"
+    if thread.name.startswith("Thread-"):
+        for suffix, group in (("(serve_forever)", "server"), ("(<lambda>)", "lambda"),
+                              ("(_monitor)", "monitor"), ("(_run)", "runner"), ("(_reader)", "reader")):
+            if thread.name.endswith(suffix):
+                return f"gateway.worker.{group}.unscoped"
     return "gateway.worker.other.unscoped"
+
+
+def sample_unscoped_workers(threads, clocks, seen):
+    """Credit Linux scheduler clocks only until the thread takes over its own accounting."""
+    if not _ENABLED:
+        return
+    with _REGISTRY_LOCK:
+        for thread in threads:
+            if thread.ident not in seen or thread is main_thread():
+                continue
+            attrs = vars(thread)
+            previous = attrs.get(_SAMPLED_CPU, 0)
+            if previous is None:
+                continue
+            now = round(clocks[thread.ident] * 1e9)
+            if now > previous and thread.is_alive():
+                attrs[_SAMPLED_CPU] = now
+                _record(_RETIRED, _worker_label(thread), now - previous, 0)
 
 
 class _ThreadCounters:
@@ -43,7 +69,7 @@ class _ThreadCounters:
         self.current = None
         self.totals = {}
         self.loop = None
-        self.worker = _worker_label()
+        self.worker = _worker_label(current_thread())
         self.last_cpu = 0
 
     def gap(self, now):
@@ -58,7 +84,10 @@ class _ThreadRetirement:
         self.tid = get_native_id()
         totals = state.totals
         self.key = id(totals)
+        thread = current_thread()
         with _REGISTRY_LOCK:
+            state.last_cpu = vars(thread).get(_SAMPLED_CPU) or 0
+            vars(thread)[_SAMPLED_CPU] = None
             _LIVE[self.key] = totals
 
     def __del__(self):

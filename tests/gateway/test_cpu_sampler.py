@@ -208,3 +208,51 @@ def test_a_burst_keeps_the_charges_of_a_sample_that_came_late(tmp_path):
     assert "async-delegate=" in summary, summary
     assert "[async-delegate]" in next(tmp_path.glob("cpu-burst-*.txt")).read_text()
 
+
+def test_sample_unscoped_worker_before_first_phase_without_double_charging():
+    from agent import phase_cpu
+
+    ready = threading.Event()
+    enter = threading.Event()
+    inside = threading.Event()
+    leave = threading.Event()
+    spent = []
+
+    def burn():
+        end = time.thread_time_ns() + 10_000_000
+        while time.thread_time_ns() < end:
+            pass
+
+    def work():
+        burn()
+        ready.set()
+        enter.wait(5)
+        with phase_cpu.phase("test.worker.late"):
+            burn()
+            inside.set()
+            leave.wait(5)
+        spent.append(time.thread_time_ns())
+
+    def cpu():
+        return phase_cpu.snapshot().get("gateway.worker.digest.unscoped", {}).get("cpu_ns", 0)
+
+    sampler = cpu_sampler.CpuSampler()
+    before = cpu()
+    thread = threading.Thread(target=work, name="compaction-digest_42-private")
+    thread.start()
+    try:
+        assert ready.wait(5)
+        sampler.sample()
+        first = cpu()
+        assert first - before >= 8_000_000
+        enter.set()
+        assert inside.wait(5)
+        sampler.sample()
+        assert cpu() - first < 3_000_000
+    finally:
+        enter.set()
+        leave.set()
+        thread.join(5)
+    sampler.sample()
+    elapsed = cpu() - before + phase_cpu.snapshot()["test.worker.late"]["cpu_ns"]
+    assert abs(elapsed - spent[0]) < 3_000_000
