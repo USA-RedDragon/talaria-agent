@@ -92,9 +92,9 @@ class DurableTurnLease:
         self.agent._touch_activity("starting new turn")
         from hermes_cli.observability.shared_metrics_process import arm_turn
         arm_turn(self.agent)
-        from agent.periodic_scheduler import schedule
+        from agent.lane_events import schedule
 
-        self.timer_handles.append(schedule(self.refresh_tick, self.refresh_interval))
+        self.timer_handles.append(schedule(self.refresh_tick, self.refresh_interval, kind="lease"))
         if self.watchdog is not None:
             self.timer_handles.append(self.watchdog.schedule())
 

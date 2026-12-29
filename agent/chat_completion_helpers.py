@@ -901,15 +901,19 @@ class _InlineRequest:
         self.lock = threading.Lock()
         self.abort_hook = self.abort  # single bound object: identity-checked on cleanup
         self._hb_stop = threading.Event()
-        self._hb = threading.Thread(target=self._activity_heartbeat, name="direct-api-activity-hb", daemon=True)
+        self._hb = None
+        self._heartbeat_handle = None
         self._watchdog = None
 
     def _activity_heartbeat(self) -> None:
         # Never put the API call itself on another worker thread — that is the nested-pool
         # deadlock this path exists to avoid (#60203). This ticker only refreshes the clock.
         while not self._hb_stop.wait(_DIRECT_API_ACTIVITY_HEARTBEAT_SECONDS):
-            with contextlib.suppress(Exception):
-                self.agent._touch_activity("waiting for non-streaming API response")
+            self._activity_tick()
+
+    def _activity_tick(self) -> None:
+        with contextlib.suppress(Exception):
+            self.agent._touch_activity("waiting for non-streaming API response")
 
     def _on_stale(self) -> None:
         # Timer thread: aborts sockets only, never issues a request (keeps the no-worker
@@ -922,19 +926,34 @@ class _InlineRequest:
 
     def start_watchdogs(self) -> None:
         """Start the activity heartbeat and (for a finite budget) the stale timer."""
-        self._hb.start()
-        if math.isfinite(self.stale_timeout) and self.stale_timeout > 0:
-            self._watchdog = threading.Timer(self.stale_timeout, self._on_stale)
-            self._watchdog.name = "direct-api-stale-watchdog"
-            self._watchdog.daemon = True
-            self._watchdog.start()
+        from agent.lane_events import schedule_if_enabled
+
+        self._heartbeat_handle = schedule_if_enabled(
+            self._activity_tick, _DIRECT_API_ACTIVITY_HEARTBEAT_SECONDS, kind="provider_activity",
+        )
+        try:
+            if self._heartbeat_handle is None:
+                self._hb = threading.Thread(target=self._activity_heartbeat, name="direct-api-activity-hb", daemon=True)
+                self._hb.start()
+            if math.isfinite(self.stale_timeout) and self.stale_timeout > 0:
+                self._watchdog = threading.Timer(self.stale_timeout, self._on_stale)
+                self._watchdog.name = "direct-api-stale-watchdog"
+                self._watchdog.daemon = True
+                self._watchdog.start()
+        except BaseException:
+            self.stop_watchdogs()
+            raise
 
     def stop_watchdogs(self) -> None:
         if self._watchdog is not None:
             self._watchdog.cancel()
         self.mark_done()
-        self._hb_stop.set()
-        self._hb.join(timeout=2.0)
+        if self._heartbeat_handle is not None:
+            self._heartbeat_handle.cancel(wait=2.0)
+        if self._hb is not None:
+            self._hb_stop.set()
+            if self._hb.ident is not None:
+                self._hb.join(timeout=2.0)
 
     def _abort_client(self, client, reason: str, log_msg: str) -> None:
         try:

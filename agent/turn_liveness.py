@@ -116,9 +116,9 @@ class TurnLivenessWatchdog:
     def schedule(self):
         """Start polling via the shared periodic scheduler; returns the cancel handle.
         Scheduled at turn entry, after the turn-active flag and activity clock are stamped."""
-        from agent.periodic_scheduler import schedule
+        from agent.lane_events import schedule
 
-        return schedule(self._tick, self._poll_s)
+        return schedule(self._tick, self._poll_s, kind="liveness")
 
     def _tick(self):
         """One poll. Returns False when the watchdog is finished."""

@@ -439,7 +439,7 @@ class _Heartbeat:
         self.checkpoint: Any = None  # the run's durable cwd checkpoint (``delegate_tool_resumable.checkpoint``)
 
     def start(self) -> None:
-        from agent.periodic_scheduler import schedule
+        from agent.lane_events import schedule
         self.handle = schedule(self.tick, _HEARTBEAT_INTERVAL)
 
     def stop(self) -> None:
