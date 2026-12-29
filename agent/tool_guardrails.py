@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from collections import deque
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Mapping
@@ -16,6 +17,8 @@ from typing import Any, Callable, Mapping
 from utils import safe_json_loads
 from agent.tool_result_classification import (
     shape_failure_error, file_mutation_result_landed, has_failure_marker, is_guardrail_refusal, is_rate_limited)
+
+logger = logging.getLogger(__name__)
 
 
 IDEMPOTENT_TOOL_NAMES = frozenset({
@@ -340,14 +343,33 @@ class ToolCallGuardrailController:
         self, tool_name: str, args: Mapping[str, Any] | None, result: str | None,
         *, failed: bool | None = None,
     ) -> ToolGuardrailDecision:
-        args = _coerce_args(args)
-        signature = ToolCallSignature.from_call(tool_name, args)
+        decision, _ = self.finish_call(tool_name, args, result, failed=failed, observe=False)
+        return decision
+
+    def finish_call(
+        self, tool_name: str, args: Mapping[str, Any] | None, result: str | None,
+        *, failed: bool | None, observe: bool, tool_call_id: str = "",
+    ) -> tuple[ToolGuardrailDecision, IdenticalCallObservation | None]:
+        signature = ToolCallSignature.from_call(tool_name, _coerce_args(args))
         if failed is None:
             failed, _ = classify_tool_failure(tool_name, result)
-        warnings = self.config.warnings_enabled
         self._check_progress(wrote=not failed and file_mutation_result_landed(tool_name, result))
         result_hash = self._track_result(signature, result) if isinstance(result, str) else ""
+        decision = self._decide_after_call(signature, result, result_hash, failed=failed)
+        observation = None
+        if observe:
+            try:
+                observation = self._observe_call(signature, args, result, result_hash,
+                                                 tool_call_id=tool_call_id, failed=failed)
+            except Exception:
+                logger.debug("stall-guard identical-call observation failed", exc_info=True)
+        return decision, observation
 
+    def _decide_after_call(
+        self, signature: ToolCallSignature, result: str | None, result_hash: str, *, failed: bool,
+    ) -> ToolGuardrailDecision:
+        tool_name = signature.tool_name
+        warnings = self.config.warnings_enabled
         if failed:
             # A throttled call retried after its cooldown is the correct move, not a replay:
             # keep it out of the exact-args streak and never give it that streak's "stop retrying
@@ -413,9 +435,16 @@ class ToolCallGuardrailController:
         repeat — the tool still executed, only the context representation is deduplicated, so polling
         semantics survive; pollers are NOT exempt here since an unchanged poll is where it saves most.
         """
-        is_plain_str = isinstance(result, str)
         signature = ToolCallSignature.from_call(tool_name, _coerce_args(args))
-        result_hash = self._track_result(signature, result) if is_plain_str else ""
+        result_hash = self._track_result(signature, result) if isinstance(result, str) else ""
+        return self._observe_call(signature, args, result, result_hash, tool_call_id=tool_call_id, failed=failed)
+
+    def _observe_call(
+        self, signature: ToolCallSignature, args: Mapping[str, Any] | None, result: str | None, result_hash: str,
+        *, tool_call_id: str, failed: bool,
+    ) -> IdenticalCallObservation:
+        is_plain_str = isinstance(result, str)
+        tool_name = signature.tool_name
 
         if is_plain_str and (signature, result_hash) == (self._identical_streak_sig, self._identical_streak_result_hash):
             self._identical_streak_count += 1

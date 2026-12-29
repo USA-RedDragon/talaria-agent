@@ -1327,19 +1327,13 @@ class AIAgent(
 
     def _append_guardrail_observation(self, tool_name: str, function_args: dict, function_result: str, *,
                                       failed: bool, tool_call_id: str = "") -> str:
-        decision = self._tool_guardrails.after_call(tool_name, function_args, function_result, failed=failed)
-        # Identical-call stall guards observe the RAW result (before the per-call loop suffix) and are applied
-        # at result construction so tool results stay append-only / cache-safe.
+        decision, observation = self._tool_guardrails.finish_call(
+            tool_name, function_args, function_result, failed=failed,
+            observe=self._stall_guards_enabled(), tool_call_id=tool_call_id,
+        )
         stall_notice = result_stub = stall_kind = None
-        if self._stall_guards_enabled():
-            try:
-                observation = self._tool_guardrails.observe_call(
-                    tool_name, function_args, function_result if isinstance(function_result, str) else None,
-                    tool_call_id=tool_call_id, failed=failed,
-                )
-                stall_notice, result_stub, stall_kind = observation.notice, observation.stub, observation.kind
-            except Exception as exc:
-                logger.debug("stall-guard identical-call observation failed: %s", exc)
+        if observation is not None:
+            stall_notice, result_stub, stall_kind = observation.notice, observation.stub, observation.kind
         # Result-reference stubbing: a 2nd+ identical call with a byte-identical FRESH result enters
         # context as a short stub. Not a cache — the tool ran; only plain-string results are stubbed.
         if result_stub and isinstance(function_result, str):

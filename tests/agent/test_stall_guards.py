@@ -194,6 +194,32 @@ def test_stub_on_second_identical_call_first_full():
     assert len(r2) < len(_BIG)
 
 
+def test_committed_result_is_fingerprinted_once_without_reusing_a_previous_result(monkeypatch):
+    from agent import tool_guardrails
+
+    digest = tool_guardrails._result_hash
+    hashed = []
+
+    def track_digest(result, tool_name):
+        hashed.append((tool_name, result))
+        return digest(result, tool_name)
+
+    monkeypatch.setattr(tool_guardrails, "_result_hash", track_digest)
+    agent = _fake_agent()
+    args = {"path": "input.txt", "offset": 1}
+    first = '{"z": 1, "payload": "' + _BIG + '"}'
+    reordered = '{"payload": "' + _BIG + '", "z": 1}'
+    changed = first.replace('"z": 1', '"z": 2')
+
+    assert agent._append("read_file", args, first, tool_call_id="c1") == first
+    repeat = agent._append("read_file", args, reordered, tool_call_id="c2")
+    assert "byte-identical" in repeat and "tool_call_id c1" in repeat
+    assert agent._append("read_file", args, changed, tool_call_id="c3") == changed
+    args["offset"] = 2
+    assert agent._append("read_file", args, changed, tool_call_id="c4") == changed
+    assert hashed == [("read_file", result) for result in (first, reordered, changed, changed)]
+
+
 def test_no_stub_when_fresh_result_differs():
     agent = _fake_agent()
     args = {"query": "hermes"}
