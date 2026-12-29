@@ -191,9 +191,10 @@ def test_backends_with_different_group_keys_are_never_polled_together(registry, 
     sessions = [registry.spawn_via_env(env, f"sleep 0.4; echo {env.key}", task_id="t1", backend="fake")
                 for env in (first, second) for _ in range(3)]
     _wait_all(sessions, 30)
+    assert {key for key, _ in seen} == {first.key, second.key}
     for key, command in seen:
-        other = "b" if key == "a" else "a"
-        assert f"/{other}/" not in command
+        other = second if key == first.key else first
+        assert f"{other.temp_dir}/" not in command
     assert [s.output_buffer for s in sessions] == ["a\n"] * 3 + ["b\n"] * 3
 
 
