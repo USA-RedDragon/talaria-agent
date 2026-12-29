@@ -220,6 +220,7 @@ async def test_no_new_messages_fallback_row_is_marked_for_internal_event(
     runner = _bootstrap(monkeypatch, tmp_path)
     runner._run_agent = AsyncMock(
         return_value={
+            "agent_persisted": False,
             "final_response": "done",
             "messages": [{"role": "user", "content": "x"}],
             "tools": [],

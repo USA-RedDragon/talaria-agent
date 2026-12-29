@@ -64,7 +64,7 @@ async def test_room_config_controls_delivery(monkeypatch, tmp_path, lane, settin
     source = _configure(runner, tmp_path, setting=setting, other_profile=other_profile)
     event = _event(internal=internal, reply_expected=reply_expected)
     event.source = source
-    result = {"final_response": "NO_REPLY", "failed": False, "api_calls": 1,
+    result = {"final_response": "NO_REPLY", "failed": False, "api_calls": 1, "agent_persisted": False,
               "messages": [{"role": "user", "content": "question",
                             "display_kind": "internal_notification" if internal else None,
                             "display_metadata": {"reply_expected": reply_expected}},
@@ -95,7 +95,6 @@ async def test_room_config_controls_delivery(monkeypatch, tmp_path, lane, settin
         from gateway.delivery_ledger import sweep_recoverable
         _, store = _db_runner(tmp_path)
         runner.session_store = store
-        result["agent_persisted"] = False
         runner._run_agent = AsyncMock(return_value=result)
         try:
             # Finish the real normal turn, then crash before the adapter sends or clears its token.

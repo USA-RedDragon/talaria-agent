@@ -142,6 +142,7 @@ async def test_unaddressed_human_turn_suppresses_silence_without_warning(monkeyp
 async def test_internal_silence_token_suppresses_delivery_but_preserves_transcript(monkeypatch, tmp_path):
     runner = _runner(monkeypatch, tmp_path)
     runner._run_agent = AsyncMock(return_value={
+        "agent_persisted": False,
         "final_response": "[SILENT]",
         "messages": [
             {"role": "user", "content": "side chatter"},

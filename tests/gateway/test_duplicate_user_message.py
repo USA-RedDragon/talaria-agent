@@ -1,19 +1,6 @@
-"""Tests for #42039 — user messages stored twice in state.db.
+"""Regression tests for duplicate user messages in state.db (#42039)."""
 
-When the agent has its own SessionDB reference (``_session_db is not None``),
-``_flush_messages_to_session_db()`` persists messages to SQLite during the
-agent run.  The gateway's ``append_to_transcript()`` must then use
-``skip_db=True`` on all fallback paths to prevent writing a second copy
-to the same SQLite file.
-
-This test covers the two fallback paths that previously lacked
-``skip_db=agent_persisted``:
-
-1. ``agent_failed_early`` path — transient 429/timeout failures
-2. ``not new_messages`` path — edge case where ``history_offset`` exceeds
-   the actual message count
-"""
-
+import asyncio
 import sys
 import types
 from datetime import datetime
@@ -25,8 +12,10 @@ from agent.turn_failure_copy import FAILED_TURN_NOTICE, PARTIAL_FAILED_TURN_NOTI
 import gateway.run as gateway_run
 from gateway.config import GatewayConfig, Platform
 from gateway.platforms.event import MessageEvent
-from gateway.session import SessionEntry, SessionSource
+from gateway.session import SessionEntry, SessionSource, SessionStore
 from gateway.session_transcript import TranscriptReadError
+from tests.fixtures.storage_read import transcript_rows
+from tests.fixtures.storage_seed import seed_messages
 
 
 def _bootstrap(monkeypatch, tmp_path):
@@ -257,32 +246,53 @@ async def test_failed_turn_with_tool_activity_does_not_recommend_blind_retry(
 # ── Test 2: agent_failed_early with no _session_db → skip_db not True ─
 
 
-# ── Test 3: not-new-messages path uses skip_db=True ───────────────────
-
-
 @pytest.mark.asyncio
-async def test_not_new_messages_skip_db_when_agent_has_session_db(
-    monkeypatch, tmp_path
+@pytest.mark.parametrize("agent_persisted", [True, False], ids=["agent-owned", "gateway-owned"])
+async def test_no_new_messages_persists_turn_exactly_once(
+    monkeypatch, tmp_path, request, agent_persisted
 ):
     runner = _bootstrap(monkeypatch, tmp_path)
+    store = SessionStore(tmp_path / "sessions", GatewayConfig())
+    request.addfinalizer(store.close_all_db_handles)
+    runner.session_store = store
+    event = _event()
+    source = event.source
+    entry = await asyncio.to_thread(store.get_or_create_session, source)
+    db = store._persistence_for_session_id(entry.session_id)
+    runner._session_db = db
+    append = MagicMock(wraps=store.append_to_transcript)
+    monkeypatch.setattr(store, "append_to_transcript", append)
+    prior = [
+        {"role": "user", "content": "previous question"},
+        {"role": "assistant", "content": "previous answer"},
+    ]
+    expected = [
+        {"role": "user", "content": event.text},
+        {"role": "assistant", "content": "Hello!"},
+    ]
+    await asyncio.to_thread(seed_messages, db, entry.session_id, *prior)
 
-    # Agent succeeds but history_offset equals messages length → no new messages
-    runner._run_agent = AsyncMock(
-        return_value={
+    async def run_agent(*, session_id, history, **_):
+        if agent_persisted:
+            await asyncio.to_thread(seed_messages, db, session_id, *expected)
+        return {
+            "agent_persisted": agent_persisted,
             "final_response": "Hello!",
-            "messages": [{"role": "user", "content": "hi"}],
+            "messages": history,
             "tools": [],
-            "history_offset": 1,  # equals len(messages) → new_messages=[]
+            "history_offset": len(history),
             "last_prompt_tokens": 0,
         }
-    )
 
-    await runner._handle_message_with_agent(
-        _event(), _source(), "agent:main:telegram:group:-1001:12345", 1
-    )
-
-    _assert_user_call_has_skip_db(
-        runner.session_store.append_to_transcript.call_args_list, True
+    runner._run_agent = run_agent
+    await runner._handle_message_with_agent(event, source, entry.session_key, 1)
+    rows = await asyncio.to_thread(transcript_rows, db, entry.session_id)
+    assert [
+        {"role": row["role"], "content": row["content"]}
+        for row in rows if row["role"] in {"user", "assistant"}
+    ] == prior + expected
+    assert [call.args[1]["role"] for call in append.call_args_list] == (
+        [] if agent_persisted else ["user", "assistant"]
     )
 
 
