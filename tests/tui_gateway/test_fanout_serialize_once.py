@@ -9,6 +9,8 @@ import asyncio
 import json
 import threading
 
+import pytest
+
 import tui_gateway.transport as transport_mod
 import tui_gateway.ws as ws_mod
 from tests.waiting import wait_until
@@ -151,3 +153,23 @@ def test_no_viewer_skips_fanout_encoding_but_late_viewer_gets_tool_history(monke
     assert params[1]['payload']['result'] == 'first\nsecond'
     assert params == mirror == [frame['params'] for frame in observed]
     assert encodes == ['tool.complete']
+
+@pytest.mark.asyncio
+async def test_socket_only_fanout_never_decodes_admitted_text(monkeypatch):
+    from types import SimpleNamespace
+
+    decoded = []
+    monkeypatch.setattr(transport_mod, 'json', SimpleNamespace(
+        dumps=json.dumps, loads=lambda text: decoded.append(text) or json.loads(text)))
+    sock = _Socket()
+    fanout = FanoutTransport(WSTransport(sock, asyncio.get_running_loop()))
+    events = _events()
+    expected = [ws_mod._sanitize_ws_text(json.dumps(event, ensure_ascii=False)) for event in events]
+    for event in events:
+        assert fanout.write(event)
+        event.clear()
+    async with asyncio.timeout(5):
+        while len(sock.sent) < len(expected):
+            await asyncio.sleep(0)
+    assert sock.sent == expected
+    assert not decoded

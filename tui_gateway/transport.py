@@ -156,9 +156,15 @@ class StdioTransport:
         return None
 
 
+@dataclass(slots=True)
+class _FanoutText:
+    text: str
+
+
 @dataclass(eq=False)
 class _FanoutPeer:
     transport: Transport
+    text_only: bool
     pending: deque = field(default_factory=deque)
     pending_bytes: int = 0
     writing: bool = False
@@ -207,7 +213,8 @@ class FanoutTransport:
                     peer.attached = True
                     peer.generation += 1
                     return True
-            self._peers.append(_FanoutPeer(transport))
+            text_only = vars(type(transport)).get("_accepts_fanout_text") is True
+            self._peers.append(_FanoutPeer(transport, text_only))
             return True
 
     def _remove(self, peer: _FanoutPeer) -> None:
@@ -343,35 +350,44 @@ class FanoutTransport:
         # Every peer's serialize_frame reuses this text (``EncodedFrame``): one encode per event.
         encoded = serialize_frame(obj, "fanout", logger)
         size = len(encoded.encode("utf-8", errors="surrogatepass"))
-        frame = json.loads(encoded)
-        if type(frame) is dict:
-            frame = EncodedFrame(frame)
-            frame.text = encoded
         overflowed: list[Transport] = []
         with self._lock:
-            for peer in list(self._peers):
-                if not peer.attached:
-                    continue
-                if (len(peer.pending) >= self._MAX_PENDING_FRAMES
-                        or peer.pending_bytes + size > self._MAX_PENDING_BYTES):
-                    logger.warning("fanout subscriber backlog full; detaching peer")
-                    self._remove(peer)
-                    notice = overflow(peer.transport) if overflow is not None else None
-                    if notice is None:
-                        overflowed.append(peer.transport)
-                    else:
-                        peer.pending.append((notice, 0))
-                        if peer not in self._peers:
-                            self._peers.append(peer)
-                        self._start_writer(peer)
-                    continue
-                peer.pending.append((frame, size))
-                peer.pending_bytes += size
-                self._start_writer(peer)
-            remaining = any(peer.attached for peer in self._peers)
+            if all(peer.text_only for peer in self._peers):
+                remaining = self._enqueue(_FanoutText(encoded), size, overflow, overflowed)
+            else:
+                remaining = None
+        if remaining is None:
+            frame = json.loads(encoded)
+            if type(frame) is dict:
+                frame = EncodedFrame(frame)
+                frame.text = encoded
+            with self._lock:
+                remaining = self._enqueue(frame, size, overflow, overflowed)
         for transport in overflowed:
             self._signal_overflow_detach(transport)
         return remaining
+
+    def _enqueue(self, frame, size, overflow, overflowed):
+        for peer in list(self._peers):
+            if not peer.attached:
+                continue
+            if (len(peer.pending) >= self._MAX_PENDING_FRAMES
+                    or peer.pending_bytes + size > self._MAX_PENDING_BYTES):
+                logger.warning("fanout subscriber backlog full; detaching peer")
+                self._remove(peer)
+                notice = overflow(peer.transport) if overflow is not None else None
+                if notice is None:
+                    overflowed.append(peer.transport)
+                else:
+                    peer.pending.append((notice, 0))
+                    if peer not in self._peers:
+                        self._peers.append(peer)
+                    self._start_writer(peer)
+                continue
+            peer.pending.append((frame, size))
+            peer.pending_bytes += size
+            self._start_writer(peer)
+        return any(peer.attached for peer in self._peers)
 
     def close(self) -> None:
         """Detach without closing sockets owned by the connection handlers."""

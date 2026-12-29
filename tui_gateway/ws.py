@@ -26,7 +26,7 @@ from gateway.session_presence import ClientPresence
 from tui_gateway.contracts.registry import CANONICAL_METHODS, METHODS
 from tui_gateway.event_replay import replay_epoch
 from tui_gateway.frame_encode import CleanText, encode_frame_sliced
-from tui_gateway.transport import EncodedFrame, serialize_frame
+from tui_gateway.transport import EncodedFrame, _FanoutText, serialize_frame
 from tui_gateway.ws_legacy_fallback import dispatch_legacy, legacy_fallback_allowed
 
 _log = logging.getLogger(__name__)
@@ -222,6 +222,8 @@ class WSTransport:
     socket (pool workers marshal onto the loop and block on the future); from the loop thread itself it would
     deadlock, so it detects that and fires-and-forgets. Loop-thread callers needing completion use ``write_async``."""
 
+    _accepts_fanout_text = True
+
     def __init__(self, ws: Any, loop: asyncio.AbstractEventLoop, *, peer: str = "unknown",
                  auth_identity: dict | None = None) -> None:
         self._ws = ws
@@ -347,7 +349,8 @@ class WSTransport:
         with self._token_lock:
             batch, self._pending_tokens = self._pending_tokens, []
             unguarded_prefix = len(batch)
-            batch.extend(_frame_line(frame, self._peer) for frame in frames)
+            batch.extend(frame.text if type(frame) is _FanoutText else _frame_line(frame, self._peer)
+                         for frame in frames)
         await self._safe_send_many(batch, is_current=is_current, unguarded_prefix=unguarded_prefix)
         return not self._closed
 
