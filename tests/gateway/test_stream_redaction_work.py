@@ -98,3 +98,32 @@ def test_random_splits_match_the_full_scrub(monkeypatch, kind):
             assert expected.startswith(shown)
             at = end
         assert shown + output.finish() == expected
+
+
+def test_empty_vault_avoids_scope_resolution_until_a_value_arrives(monkeypatch):
+    monkeypatch.setattr(vault, '_VAULT_REDACTION_VALUES', {})
+    monkeypatch.setattr(vault, '_REVISIONS', {})
+    home = 'one'
+    calls = []
+
+    def scope():
+        calls.append(home)
+        return home
+
+    monkeypatch.setattr(vault, '_vault_scope', scope)
+    text = 'rare purple lantern'
+    assert vault.redact_registered_vault_values(text) == text
+    assert vault.vault_prefix_start('rare') == 4
+    assert not calls
+    vault.register_vault_redaction_value(text)
+    assert vault.vault_prefix_start('rare') == 0
+    assert vault.redact_registered_vault_values(text) == '«redacted-vault-secret»'
+    home = 'two'
+    assert vault.redact_registered_vault_values(text) == text
+    assert vault.vault_prefix_start('rare') == 4
+    home = 'one'
+    vault.clear_vault_redaction_values()
+    calls.clear()
+    assert vault.redact_registered_vault_values(text) == text
+    assert vault.vault_prefix_start('rare') == 4
+    assert not calls

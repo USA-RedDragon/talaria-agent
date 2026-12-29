@@ -69,6 +69,8 @@ def clear_vault_redaction_values() -> None:
 def vault_prefix_start(text: str) -> int:
     """Index before a suffix which a later delta could complete into a vault value."""
     with _VAULT_REDACTION_LOCK:
+        if not _VAULT_REDACTION_VALUES:
+            return len(text)
         values = tuple(_VAULT_REDACTION_VALUES.get(_vault_scope(), ()))
     return exact_prefix_start(text, values)
 
@@ -91,6 +93,8 @@ def redact_registered_vault_values(text: str) -> str:
     if not isinstance(text, str) or not text:
         return text
     with _VAULT_REDACTION_LOCK:
+        if not _VAULT_REDACTION_VALUES:
+            return text
         bucket = _VAULT_REDACTION_VALUES.get(_vault_scope())
         values = sorted(bucket, key=len, reverse=True) if bucket else ()  # longest first: a substring never shadows its superstring
     for value in values:
