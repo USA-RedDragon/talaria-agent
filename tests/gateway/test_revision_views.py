@@ -394,3 +394,61 @@ async def test_explicit_home_rechecks_native_access_and_unknown_mode_is_off(tmp_
             assert json.loads(ws.ws.sent[-1])['result']['sessions'] == []
         finally:
             await conn.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['shadow', 'on'])
+async def test_churn_keeps_the_last_proven_page(tmp_path, monkeypatch, mode):
+    from tests.fixtures.storage_seed import seed_messages, seed_session
+
+    async with viewer(tmp_path, monkeypatch, mode) as (store, conn, ws):
+        db = store.persistence
+        seed_session(db, 'worker', 'subagent', model_config={'_delegate_from': 'chat0003'})
+        for n in range(3):
+            db.sessions.set_title('chat0003', f'change {n}')
+            last = await send(conn, ws, 1)
+        views = conn.revision_views
+        assert views.direct
+        seed_messages(db, 'worker', {'role': 'assistant', 'content': 'unrelated'})
+        assert await send(conn, ws, 1) == last
+        assert views.renders == 3
+        assert not views.mismatches
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['shadow', 'on'])
+async def test_wide_picker_retains_bounded_text_without_losing_rows(tmp_path, monkeypatch, mode):
+    async with viewer(tmp_path, monkeypatch, mode, 540) as (store, conn, ws):
+        store.persistence.sessions.set_title('chat0001', 'wide 🦎')
+        views = conn.revision_views
+        monkeypatch.setattr(views.cache, 'byte_limit', 420_000)
+        first = await send(conn, ws, 1, limit=20000)
+        assert 'wide 🦎' in first
+        assert await send(conn, ws, 1, limit=20000) == first
+        assert views.renders == 1
+        assert not views.mismatches
+        assert 0 < views.cache._size <= views.cache.byte_limit
+        assert isinstance(next(iter(views.cache._held.values())).clean, bytes)
+        assert json.dumps(await conn.dispatch(request(1, limit=20000)), ensure_ascii=False) == first
+        assert views.renders == 1
+
+
+@pytest.mark.asyncio
+async def test_shadow_compares_the_cached_wire_text_without_reencoding(tmp_path, monkeypatch):
+    from tui_gateway.transport import EncodedFrame
+
+    async with viewer(tmp_path, monkeypatch, 'shadow') as (_, conn, ws):
+        first = await send(conn, ws, 1)
+        encoded = []
+        dumps = json.dumps
+
+        def count(obj, *args, **kwargs):
+            if isinstance(obj, EncodedFrame) and 'sessions' in obj:
+                encoded.append(1)
+            return dumps(obj, *args, **kwargs)
+
+        monkeypatch.setattr(json, 'dumps', count)
+        assert await send(conn, ws, 1) == first
+        assert not encoded
+        assert conn.revision_views.comparisons == 2
+        assert not conn.revision_views.mismatches

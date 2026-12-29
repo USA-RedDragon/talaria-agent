@@ -72,16 +72,21 @@ class _ViewCache(listing._PageCache):
     byte_limit = 4 * 1024 * 1024
     reused_rows = 0
 
-    def encode(self, key, page, retain):
+    def encode(self, key, page, retain_fragments):
         from gateway.session_poll_cache import _encode
-        if not retain or len(page['sessions']) > 512:
-            return super().encode(key, page, retain)
+        if not retain_fragments or len(page['sessions']) > 512:
+            encoded, clean, size, fragments = super().encode(key, page, retain_fragments)
+            if encoded is clean and size > self.byte_limit and not clean.isascii():
+                packed = clean.encode('utf-8')
+                if sys.getsizeof(packed) < size:
+                    return packed, packed, sys.getsizeof(packed), None
+            return encoded, clean, size, fragments
         prior = self._held.get(key)
         previous = prior.fragments if prior is not None and prior.fragments else {}
         fragments, rows = {}, []
         for row in page['sessions']:
             if any(type(value) not in (str, bool, int, float, type(None)) for value in row.values()):
-                return super().encode(key, page, retain)
+                return super().encode(key, page, retain_fragments)
             signature = repr(row)
             text = previous.get(signature)
             if text is None:
@@ -220,6 +225,7 @@ class RevisionViews:
     def _shadow_read(self, authority, actor, **params):
         with phase(SHADOW_PHASE):
             from agent.message_sanitization import _sanitize_surrogates
+            from tui_gateway.transport import EncodedFrame
             from agent.redact_phone_policy import display_revision
 
             try:
@@ -234,16 +240,18 @@ class RevisionViews:
             self.comparisons += 1
             try:
                 trial = listing.stored_picker_sessions(authority, actor, view=self, **params)
-                encoded = _sanitize_surrogates(json.dumps(baseline, ensure_ascii=False))
+                encoded = (baseline.text if type(baseline) is EncodedFrame
+                           else _sanitize_surrogates(json.dumps(baseline, ensure_ascii=False)))
                 if not isinstance(trial, Rendered):
                     clean = _sanitize_surrogates(json.dumps(trial, ensure_ascii=False))
                     cause = 'scope' if self._scope is None else 'page'
                     detail = cause + ('_equal' if clean == encoded else '_different')
                 elif not revisions or policy is None:
-                    detail = 'baseline_equal' if trial.page.clean == encoded else 'baseline_different'
+                    detail = 'baseline_equal' if trial.page.frame_text() == encoded else 'baseline_different'
                 else:
                     generation, rule = revisions[0]
-                    if trial.page.clean == encoded:
+                    clean = trial.page.frame_text()
+                    if clean == encoded:
                         reason = None
                     elif trial.scope.rule != rule or trial.scope.display != policy or display_revision() != policy:
                         reason = 'policy_redaction'
@@ -251,7 +259,7 @@ class RevisionViews:
                           or listing.authority_persistence(authority).sessions.read_generation() != generation):
                         reason = 'revision_race'
                     else:
-                        reason = _mismatch(baseline, trial.page.clean)
+                        reason = _mismatch(baseline, clean)
                         detail = 'malformed_different'
             except _VIEW_FAILURES:
                 pass
@@ -306,6 +314,7 @@ class PendingView(dict):
 
     @phase_function(VIEW_PHASE)
     def validate(self, views, authority, actor):
+        self.text = self.rendered.page.frame_text()
         return views.invalid_reason(authority, actor, self.rendered)
 
     async def at_send(self):
@@ -328,7 +337,7 @@ class PendingView(dict):
                             views.served(candidate.reused)
                             if candidate.reused:
                                 views._streak = 0
-                            return {**self, 'result': _with_frame({}, candidate.rendered.page.clean)}
+                            return {**self, 'result': _with_frame({}, candidate.text)}
                         reason = 'authority_changed'
             except _VIEW_FAILURES:
                 reason = 'fallback_uncertain'

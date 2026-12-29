@@ -260,7 +260,7 @@ def stored_picker_sessions(authority, actor, *, limit, include_hidden=False, wor
               or not _native_reader(authority, actor)):
             note_page_hit(False, 'visibility')
         else:
-            saved = cache.put(key, generation, revision, reads, page, retain=view is None or not view.churning)
+            saved = cache.put(key, generation, revision, reads, page, retain_fragments=view is None or not view.churning)
             if view is not None and saved is not None:
                 return view.render(page, saved, scope)
         return page
@@ -552,8 +552,8 @@ class _Page:
     mounted: dict
     recheck: dict
     cron: dict
-    encoded: str
-    clean: str
+    encoded: str | bytes
+    clean: str | bytes
     size: int
     fragments: dict | None = None
 
@@ -563,10 +563,16 @@ class _Page:
         jobs = store.sessions.cron_run_jobs(list(self.cron))
         return all(jobs.get(sid) == job for sid, job in self.cron.items())
 
+    def frame_text(self):
+        if isinstance(self.clean, bytes):
+            from tui_gateway.frame_encode import CleanText
+            return CleanText(self.clean.decode('utf-8'))
+        return self.clean
+
     def result(self):
         from gateway.session_poll_cache import _decode
         note_page_hit(True)
-        return _decode(self.encoded, self.clean)
+        return _decode(self.encoded, self.frame_text())
 
 
 class _PageCache:
@@ -606,12 +612,12 @@ class _PageCache:
         self._held.move_to_end(key)
         return page
 
-    def encode(self, key, page, retain):
+    def encode(self, key, page, retain_fragments):
         from gateway.session_poll_cache import _encode
         return (*_encode(page, True), None)
 
-    def put(self, key, generation, revision, reads, page, *, retain=True):
-        encoded, clean, size, fragments = self.encode(key, page, retain)
+    def put(self, key, generation, revision, reads, page, *, retain_fragments=True):
+        encoded, clean, size, fragments = self.encode(key, page, retain_fragments)
         examined, mounted = frozenset(reads.examined), reads.mounted
         size += sys.getsizeof(reads.recheck) + sys.getsizeof(reads.mask)
         if reads.mask:
@@ -624,8 +630,6 @@ class _PageCache:
         if old := self._held.pop(key, None):
             self._size -= old.size
         saved = _Page(generation, revision, reads.mask, examined, mounted, reads.recheck, cron, encoded, clean, size, fragments)
-        if not retain:
-            return saved
         self._held[key] = saved
         self._size += size
         while len(self._held) > 128 or self._size > self.byte_limit:
