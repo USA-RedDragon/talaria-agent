@@ -178,17 +178,24 @@ def listing_marks(holder, owner_ids, session_ids):
     from .._state.trash import TRASH_PREFIX
     owners = list(dict.fromkeys(str(sid) for sid in owner_ids))
     ids = list(dict.fromkeys(str(sid) for sid in session_ids))
-    from ..conversation._store.local import _UNTRACKED, listing_meta_version
+    from ..conversation._store.local import _UNTRACKED, listing_meta_version, listing_policy_revisions
     keys = ([POLICY_PREFIX + sid for sid in owners] + [LEGACY_PREFIX + sid for sid in owners]
             + [TRASH_PREFIX + sid for sid in ids])
     receipts, legacy, trashed = {}, {}, set()
-    held, lock = holder.__dict__.setdefault('_listing_marks_by_version', ([None, {}], threading.Lock()))
+    held, lock = holder.__dict__.setdefault('_listing_marks_by_version', ([None, {}, None], threading.Lock()))
     with holder._read_ctx() as conn:
         # Each key's version (or None: no such row), reused while no receipt, legacy binding or trash mark was
         # written (``listing_meta_version``, read on this snapshot's connection with the rest).
-        version = listing_meta_version(conn)
+        version = listing_meta_version(holder, conn)
+        policy = listing_policy_revisions(holder, conn, version)
         with lock:
-            known = dict(held[1]) if held[0] is not None and held[0] == version else {}
+            if held[0] == version:
+                known = dict(held[1])
+            elif policy and held[2] and policy.scope == held[2].scope:
+                known = {key: held[1][key] for key in policy.keys
+                         if key in held[1] and policy.unchanged(held[2], key)}
+            else:
+                known = {}
         missing = [key for key in keys if key not in known]
         if missing:
             found = _meta_values(conn, missing)
@@ -196,9 +203,10 @@ def listing_marks(holder, owner_ids, session_ids):
             known.update(fresh)
             if version is not _UNTRACKED:
                 with lock:
-                    if held[0] is None or held[0] != version:
-                        held[0], held[1] = version, {}
-                    held[1].update(fresh)
+                    if held[0] != version:
+                        held[:] = version, known, policy
+                    else:
+                        held[1].update(fresh)
         for key in keys:
             value = known[key]
             if value is None:

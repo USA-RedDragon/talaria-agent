@@ -2,11 +2,12 @@
 
 
 import json
+import sqlite3
 import threading
 from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Optional
+from typing import NamedTuple, Optional
 
 
 POLICY_PREFIX = 'gateway.local_policy.v1:'
@@ -93,27 +94,70 @@ _LISTING_TRIGGERS = ('state_meta_listing_version_insert', 'state_meta_listing_ve
 _UNTRACKED = object()
 
 
-def listing_meta_version(conn):
+def listing_meta_version(db, conn):
     """The version every write of a local receipt, legacy binding or trash mark moves (the ``state_meta`` triggers
     in ``_schema_ddl``), read on *conn* so it matches *conn*'s other reads; ``_UNTRACKED`` (equal to nothing else)
     when the triggers are missing."""
-    value, triggers = conn.execute(
+    if conn.in_transaction and conn is db._conn:
+        return _UNTRACKED
+    value, triggers, schema, identity = conn.execute(
         "SELECT (SELECT value FROM state_meta WHERE key = ?), "
-        "(SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name IN (?, ?, ?))",
+        "(SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name IN (?, ?, ?)), "
+        "schema_version, (SELECT value FROM state_meta WHERE key = 'store_instance_id') FROM pragma_schema_version",
         (LISTING_META_VERSION_KEY, *_LISTING_TRIGGERS)).fetchone()
-    return ('v', value) if triggers == len(_LISTING_TRIGGERS) else _UNTRACKED
+    return ((db._conn, identity, schema), value) if triggers == len(_LISTING_TRIGGERS) else _UNTRACKED
 
 
-def _reset_lineages(conn):
-    """``[(owner, lineage)]`` of every receipt whose lineage has more than one segment."""
-    found = []
-    rows = conn.execute("SELECT value FROM state_meta WHERE key GLOB ? AND json_valid(value) "
-                        "AND json_array_length(value, '$.lineage') > 1", (POLICY_PREFIX + '*',)).fetchall()
-    for (raw,) in rows:
+class _PolicyRevisions(NamedTuple):
+    scope: tuple
+    keys: dict[str, Optional[int]]
+
+    def unchanged(self, previous, key):
+        return key in previous.keys and self.keys[key] == previous.keys[key]
+
+
+def listing_policy_revisions(db, conn, version):
+    from ..._schema_ddl import LISTING_META_KEY_REVISION_TRIGGERS
+
+    if version is _UNTRACKED or not conn.in_transaction:
+        return None
+    held, lock = db.__dict__.setdefault('_listing_policy_revisions', ([None, None], threading.Lock()))
+    with lock:
+        if held[0] == version:
+            return held[1]
+    try:
+        triggers, packed = conn.execute(
+            "SELECT (SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name IN (?, ?, ?)), "
+            "(SELECT json_group_object(key, revision) FROM (SELECT m.key, r.revision FROM state_meta m "
+            "LEFT JOIN session_listing_meta_revisions r ON r.key = m.key WHERE m.key GLOB ? ORDER BY m.key))",
+            (*LISTING_META_KEY_REVISION_TRIGGERS, POLICY_PREFIX + '*')).fetchone()
+    except sqlite3.OperationalError as exc:
+        if str(exc) != 'no such table: session_listing_meta_revisions':
+            raise
+        return None
+    if triggers != len(LISTING_META_KEY_REVISION_TRIGGERS):
+        return None
+    result = _PolicyRevisions(version[0], json.loads(packed))
+    with lock:
+        held[:] = version, result
+    return result
+
+
+def _reset_lineages(conn, changed=None):
+    if changed is None:
+        where, arg = 'key GLOB ?', POLICY_PREFIX + '*'
+    elif changed:
+        where, arg = 'key IN (SELECT value FROM json_each(?))', json.dumps(changed)
+    else:
+        return {}
+    found = {}
+    rows = conn.execute(f"SELECT key, value FROM state_meta WHERE {where} AND json_valid(value) "
+                        "AND json_array_length(value, '$.lineage') > 1", (arg,)).fetchall()
+    for key, raw in rows:
         receipt = json.loads(raw)
         owner, lineage = receipt.get('session_id'), receipt.get('lineage')
         if isinstance(owner, str) and all(isinstance(sid, str) for sid in lineage):
-            found.append((owner, tuple(lineage)))
+            found[key] = owner, tuple(lineage)
     return found
 
 
@@ -132,16 +176,25 @@ def _index_of(conn, lineages):
 
 def _versioned_lineage_index(db, conn):
     """``local_lineage_index`` reusing the receipts' lineages while ``listing_meta_version`` holds."""
-    version = listing_meta_version(conn)
-    held, lock = db.__dict__.setdefault('_reset_lineages_by_version', ([None, None], threading.Lock()))
+    version = listing_meta_version(db, conn)
+    held, lock = db.__dict__.setdefault('_reset_lineages_by_version', ([None, {}, None], threading.Lock()))
     with lock:
-        lineages = held[1] if held[0] is not None and held[0] == version else None
-    if lineages is None:
-        lineages = _reset_lineages(conn)
+        saved, lineages, previous = held
+    if saved != version:
+        policy = listing_policy_revisions(db, conn, version)
+        if policy and previous and policy.scope == previous.scope:
+            changed = [key for key in policy.keys if not policy.unchanged(previous, key)]
+            fresh = _reset_lineages(conn, changed)
+            retained = {key: value for key, value in lineages.items()
+                        if key in policy.keys and policy.unchanged(previous, key)}
+            retained.update(fresh)
+            lineages = {key: retained[key] for key in policy.keys if key in retained}
+        else:
+            lineages = _reset_lineages(conn)
         if version is not _UNTRACKED:
             with lock:
-                held[0], held[1] = version, lineages
-    return _index_of(conn, lineages)
+                held[:] = version, lineages, policy
+    return _index_of(conn, lineages.values())
 
 
 def local_lineage_index(conn):

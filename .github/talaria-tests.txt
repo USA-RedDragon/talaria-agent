@@ -1401,3 +1401,4 @@ tests/tools/test_await_exit_parked_wakes.py
 tests/agent/test_codex_hook_reuse.py
 tests/cron/test_companion.py
 tests/cron/test_cron_plugin_api.py
+tests/gateway/test_session_list_receipt_work.py
