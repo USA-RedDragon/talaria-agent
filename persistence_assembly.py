@@ -24,6 +24,7 @@ from typing import Any, Callable, Iterator, Mapping, Optional
 from persistence import ProfileScope, StorageHealth
 from persistence.core.admin import PHYSICAL_ADMIN, AdminUnsupported, ProfileRepairAdmin, StoreAdmin
 from persistence.core.backend import PersistenceStore
+from persistence.housekeeping.maintenance import SessionWatchRead, SessionWatchRevision
 
 __all__ = [
     "Persistence",
@@ -36,6 +37,7 @@ __all__ = [
     "open_profile_repair",
     "open_store_admin",
     "profile_scope",
+    "session_watch_snapshot",
     "storage_health",
     "store_exists",
     "store_location",
@@ -356,6 +358,22 @@ def live_stores() -> Iterator[list[Persistence]]:
         finally:
             for handle in handles:
                 handle.close()
+
+
+def session_watch_snapshot(path: Path, identity: tuple[int, int], previous: SessionWatchRevision | None,
+                           limit: int) -> SessionWatchRead | None:
+    from persistence.sqlite import _registry
+    from persistence.sqlite._backend import translated
+    from persistence.sqlite.housekeeping._session_watch import read_holder_watch
+
+    with translated(), _registry.borrow_live_session_db(path, identity) as holder:
+        if holder is not None:
+            available, result = read_holder_watch(holder, previous, limit)
+            if available:
+                return result
+    with translated(), open_persistence_reader(path, patience_s=0.05) as reader:
+        holder = reader._bound_store().holder()
+        return read_holder_watch(holder, previous, limit)[1]
 
 
 def cron_history_revision(path: Path, job: str) -> tuple | None:

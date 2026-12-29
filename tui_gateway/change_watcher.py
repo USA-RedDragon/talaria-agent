@@ -600,6 +600,30 @@ _CHANGE_BROADCAST_FLOOR_S = {"sessions.changed": 2.0, "platforms.changed": 5.0, 
 _change_sigs: dict[str, Any] = {}
 _change_checked_at: dict[str, float] = {}
 _change_broadcast_at: dict[str, float] = {}
+_revision_session_watch = None
+
+
+def _revision_watch_paths():
+    for root in _watched_homes():
+        location = _watch_store(root.expanduser().resolve())
+        if location is not None:
+            yield root, location
+
+
+def _revision_sessions_changed(now: float) -> dict | None:
+    from tui_gateway.session_change_watch import RevisionSessionWatch
+
+    global _revision_session_watch
+    if _revision_session_watch is None:
+        _revision_session_watch = RevisionSessionWatch(_SESSIONS_CHANGED_ID_CAP)
+    home = _watcher_home()
+    roster_stamp = (home, id(_served_profile_homes), len(_served_profile_homes))
+
+    def serves(root: Path) -> bool:
+        return root == home or root in _served_profile_homes
+
+    return _revision_session_watch.tick(now, _revision_watch_paths, roster_stamp=roster_stamp, serves=serves,
+                                        floor=_CHANGE_BROADCAST_FLOOR_S['sessions.changed'])
 
 
 def _broadcast_watched_changes(now: float | None = None) -> None:
@@ -607,12 +631,25 @@ def _broadcast_watched_changes(now: float | None = None) -> None:
     First sighting seeds silently so a gateway boot never fires a refresh storm."""
     from agent.phase_cpu import phase
 
+    global _revision_session_watch
     with phase("gateway.background.change_watcher"):
         now = time.monotonic() if now is None else now
+        revision_views = os.environ.get('TALARIA_REVISION_VIEWS') == 'on'
+        if not revision_views and _revision_session_watch is not None:
+            _revision_session_watch.close()
+            _revision_session_watch = None
         for event, (interval, sig_fn, payload_fn, *diff_fn) in _CHANGE_WATCHES.items():
             if now - _change_checked_at.get(event, -interval) < interval:
                 continue
             _change_checked_at[event] = now
+            if event == 'sessions.changed' and revision_views:
+                try:
+                    payload = _revision_sessions_changed(now)
+                    if payload is not None:
+                        _broadcast_global_event(event, payload)
+                except (OSError, RuntimeError):
+                    logger.debug('Session revision watch pass failed', exc_info=True)
+                continue
             try:
                 sig = sig_fn()
             except Exception:

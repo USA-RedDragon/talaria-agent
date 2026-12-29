@@ -501,6 +501,21 @@ def borrow_live_shared_session_dbs() -> Iterator[list[StoreHolder]]:
             release(db)
 
 
+@contextlib.contextmanager
+def borrow_live_session_db(path: Path, identity: tuple[int, int]) -> Iterator[Optional[StoreHolder]]:
+    with _lock:
+        generation = _generations.get(path)
+        db = None
+        if generation is not None and not generation.retired and generation.identity == identity:
+            db = generation.db
+            generation.refcount += 1
+    try:
+        yield db
+    finally:
+        if db is not None:
+            release(db)
+
+
 def stats() -> dict[str, int]:
     """Registry census for tests and diagnostics (no locks held long)."""
     with _lock:

@@ -39,6 +39,8 @@ __all__ = [
     "SessionExportRow",
     "SessionLineageExport",
     "SessionMaintenance",
+    "SessionWatchRead",
+    "SessionWatchRevision",
     "TreeServeFacts",
 ]
 
@@ -77,6 +79,21 @@ SESSION_PROJECTION_FIELDS: tuple[str, ...] = (
 
 #: One exported transcript row: the stored row ``MessageRepository.read_transcript`` serves; ``as_wire_row()`` is its exported wire dict.
 ExportedMessage = TranscriptRow
+
+
+@dataclass(frozen=True, slots=True)
+class SessionWatchRevision:
+    instance: str
+    schema: int
+    projection: int
+    admissions: int
+    running: frozenset[str] | None
+
+
+@dataclass(frozen=True, slots=True)
+class SessionWatchRead:
+    revision: SessionWatchRevision
+    rows: tuple[tuple[str, str | None], ...] | None
 
 
 @dataclass(frozen=True, slots=True)

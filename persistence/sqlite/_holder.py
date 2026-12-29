@@ -29,6 +29,7 @@ from typing import Any, Callable, Iterator, Optional, TypeVar, cast
 
 from agent.phase_cpu import phase_function
 from hermes_constants import mkdir_under_hermes_home
+from persistence.commit_hints import has_subscribers, publish_commit
 from persistence.sqlite._state.common import escape_like as _escape_like, stat_db_file_identity as _stat_db_file_identity
 from persistence.sqlite._state.holders import read_only_db_uri
 from persistence.sqlite._state.health import (
@@ -988,7 +989,9 @@ class StoreHolder:
                     self._conn.execute("BEGIN IMMEDIATE")
                     try:
                         fn_started = True
+                        changes_before = self._conn.total_changes if has_subscribers(self.db_path) else None
                         result = fn(self._conn)
+                        changed = changes_before is None or self._conn.total_changes != changes_before
                         self._conn.commit()
                     except BaseException:
                         try:
@@ -998,6 +1001,8 @@ class StoreHolder:
                         except Exception:  # health: allow BLE001 S110 -- a failed rollback must not hide the error re-raised
                             pass
                         raise
+                if changed and has_subscribers(self.db_path):
+                    self._publish_commit_hint()
                 # Success — periodic best-effort checkpoint + FTS merge.
                 self._write_count += 1
                 if self._write_count % self._CHECKPOINT_EVERY_N_WRITES == 0:
@@ -1078,6 +1083,12 @@ class StoreHolder:
                     if self._is_structural_corruption_error(exc):
                         self._halt_db_corrupt(exc)
                 raise
+
+    def _publish_commit_hint(self) -> None:
+        try:
+            publish_commit(self.db_path)
+        except Exception:
+            logger.exception('Could not publish a session-store commit hint')
 
     def _write_sql(
         self, sql: str, params: Any = (), *, many: bool = False, patience_s: Optional[float] = None,
