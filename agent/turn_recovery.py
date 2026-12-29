@@ -1912,6 +1912,9 @@ def route_classified_error(
                 task_id=effective_task_id, trigger="overflow", overflow_reason=classified.reason.value,
             )
             conversation_history = conversation_history_after_compression(agent, messages, conversation_history)
+            from agent.turn_boundary_handoff import carrying_child
+            if carrying_child(agent):
+                return _verdict("handoff")
             if len(messages) < original_len or old_ctx > _LONG_CONTEXT_TIER_CAP:
                 agent._buffer_diagnostic_status(
                     COMPRESSION_RETRY_CONTEXT_REDUCED_STATUS_TEMPLATE.format(

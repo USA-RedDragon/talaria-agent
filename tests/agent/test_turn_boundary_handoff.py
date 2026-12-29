@@ -106,6 +106,58 @@ def _carry_child(agent):
     boundary.request(agent, tool_round=False)
 
 
+def _carry_blocked_digests(root):
+    import time
+
+    from agent import turn_context
+    from tests.fixtures.storage_seed import seed_messages
+
+    db = _db(root)
+    seed_messages(db, "s1", *[
+        {"role": role, "content": f"{i} {role}"} for i in range(10) for role in ("user", "assistant")
+    ])
+    agent = _agent(db, "s1")
+    agent.platform = "subagent"
+    agent.compression_enabled = agent.compression_in_place = agent._compression_feasibility_checked = True
+    compressor = agent.context_compressor
+    compressor.bind_session_state(db, "s1", persistence=db)
+    both_started = threading.Barrier(2, action=lambda: _carry_child(agent), timeout=5)
+
+    def blocked(*args, **kwargs):
+        both_started.wait()
+        threading.Event().wait(60)
+        raise AssertionError("predecessor waited for a digest")
+
+    def summarize(*args, **kwargs):
+        return compressor._digest_summary_parts(["a", "b"], ["1", "2"], 2000, False, time.monotonic())
+
+    with (patch.object(turn_context, "_preflight_request_tokens", return_value=10_000_000),
+          patch.object(turn_context, "_should_run_preflight_estimate", return_value=True),
+          patch.object(compressor, "should_defer_preflight_to_real_usage", return_value=False),
+          patch.object(compressor, "compress", summarize), patch.object(compressor, "_call_summary_llm", blocked)):
+        result = _run(agent, "search something", _rows(root))
+    assert result["handed_off"] and not result["failed"]
+    assert agent._handoff_compaction_tokens == 10_000_000
+    agent.client.chat.completions.create.assert_not_called()
+    print("handed off", flush=True)
+
+
+def test_carried_child_process_exits_with_blocked_digests(tmp_path):
+    import subprocess
+    import sys
+
+    script = ("from pathlib import Path; import sys; "
+              "from tests.agent.test_turn_boundary_handoff import _carry_blocked_digests; "
+              "_carry_blocked_digests(Path(sys.argv[1]))")
+    try:
+        result = subprocess.run([sys.executable, "-c", script, str(tmp_path)], capture_output=True, timeout=12, check=True)
+    except subprocess.TimeoutExpired as exc:
+        pytest.fail(f"process stuck after boundary: {b'handed off' in (exc.stdout or b'')}")
+    assert b"handed off" in result.stdout
+    rows = _rows(tmp_path)
+    assert len(rows) == 21 and rows[-1]["content"] == "search something"
+
+
 def test_child_ttfb_on_last_attempt_replays_on_successor(tmp_path, monkeypatch):
     agent = _agent(_db(tmp_path), "s1")
     agent._api_max_retries = 1

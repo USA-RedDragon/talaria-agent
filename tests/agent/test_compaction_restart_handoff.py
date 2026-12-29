@@ -131,6 +131,121 @@ def _summarizer(on_call=None):
 # --------------------------------------------------------------------------- boundary handoff
 
 
+@pytest.mark.parametrize("mark_first,trigger", [(True, "tool"), (False, "tool"), (True, "413"), (True, "tier")])
+def test_carried_child_restarts_uncommitted_summary(db, window, monkeypatch, mark_first, trigger):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agent import conversation_compression as cc
+    from tools.delegate_tool_handoff import RESUME_MESSAGE, _child_state, _ResumedUnit
+
+    first = _gateway_agent(db)
+    first.platform = "subagent"
+    if trigger == "tool":
+        response = _response("Searching now.", [_call()], prompt_tokens=OVER)
+    elif trigger == "413":
+        response = Exception("Request entity too large")
+        response.status_code = 413
+    else:
+        response = Exception("Extra usage is required for long context requests.")
+        response.status_code = 429
+    first.client.chat.completions.create.side_effect = [response]
+    started, release = threading.Event(), threading.Event()
+    workers = []
+    pool = cc._get_compress_timeout_executor()
+    submit = pool.submit
+
+    def capture(*args, **kwargs):
+        worker = submit(*args, **kwargs)
+        workers.append(worker)
+        return worker
+
+    monkeypatch.setattr(pool, "submit", capture)
+
+    def slow():
+        started.set()
+        assert release.wait(30)
+
+    def stored():
+        return json.dumps(transcript_rows(db, SID)).encode()
+
+    with ThreadPoolExecutor(1) as turns, _summarizer(slow) as old:
+        turn = turns.submit(_run, first, ASK, conversation(db, SID))
+        try:
+            assert started.wait(10)
+            before = stored()
+            if mark_first:
+                boundary.mark_restarting_child(first)
+            boundary.request(first, tool_round=False)
+            if not mark_first:
+                boundary.mark_restarting_child(first)
+            assert turn.result(timeout=2)["handed_off"]
+            assert not workers[0].done()
+            assert not db.coordination.get_compression_lock_holder(session_id=SID)
+            if trigger == "tool":
+                assert stored() == before
+            else:
+                rows = transcript_rows(db, SID)
+                assert json.dumps(rows[:-1]).encode() == before
+                assert rows[-1]["role"] == "user" and rows[-1]["content"] == ASK
+            second = _gateway_agent(db)
+            second.platform = "subagent"
+            second.client.chat.completions.create.side_effect = [_response("Done.")]
+            state = json.loads(json.dumps(_child_state(first)))
+            history = conversation(db, SID)
+            unit = _ResumedUnit({"handoff": {}, "kept": {}, "delegation_id": "test"})
+            unit._carry_progress(second, state, history)
+            with _summarizer() as fresh:
+                final = _run(second, RESUME_MESSAGE, history)
+            assert "compaction_tokens" not in _child_state(second)
+            assert final["final_response"] == "Done."
+            _assert_consistent(db, fresh, first, second)
+            committed = stored()
+            rollback = MagicMock(wraps=cc._rollback_durable_cooldown)
+            monkeypatch.setattr(cc, "_rollback_durable_cooldown", rollback)
+        finally:
+            release.set()
+            for worker in workers:
+                worker.result(timeout=5)
+        assert stored() == committed
+        rollback.assert_not_called()
+        old.assert_called_once()
+        assert first.client.chat.completions.create.call_count == second.client.chat.completions.create.call_count == 1
+
+
+def test_carried_child_joins_an_admitted_commit(db, window, monkeypatch):
+    import threading
+
+    from agent import conversation_compression as cc
+    from tools.delegate_tool_handoff import _child_state
+
+    child = _gateway_agent(db)
+    child.platform = "subagent"
+    child.client.chat.completions.create.side_effect = [_response("Searching now.", [_call()], prompt_tokens=OVER)]
+    joining = threading.Event()
+    begin = cc.CompressionCommitFence.begin_commit
+    wait = cc._await_in_flight_commit
+
+    def admit(fence, *args, **kwargs):
+        assert begin(fence, *args, **kwargs)
+        boundary.mark_restarting_child(child)
+        boundary.request(child, tool_round=False)
+        assert joining.wait(3)
+        return True
+
+    def join(*args, **kwargs):
+        joining.set()
+        return wait(*args, **kwargs)
+
+    monkeypatch.setattr(cc.CompressionCommitFence, "begin_commit", admit)
+    monkeypatch.setattr(cc, "_await_in_flight_commit", join)
+    with _summarizer() as summary:
+        result = _run(child, ASK, conversation(db, SID))
+    assert joining.is_set() and result["handed_off"]
+    assert "compaction_tokens" not in _child_state(child)
+    _assert_consistent(db, summary, child)
+
+
 @pytest.mark.parametrize("when", ["summary-in-flight", "after-commit"])
 def test_boundary_handoff_around_a_compaction_resumes_on_the_compacted_chat(db, window, when):
     """``restart_turn_handoff_boundary``: the restart asks while the summary is being written, or while the

@@ -231,6 +231,9 @@ def _child_state(child: Any) -> dict[str, Any]:
     """What the child reached that only this process knows: its working directory and current session id."""
     from tools.delegate_tool_wait import state_waits
     state: dict[str, Any] = {"session_id": getattr(child, "session_id", None), **_registry_progress(child)}
+    tokens = getattr(child, "_handoff_compaction_tokens", None)
+    if type(tokens) is int:
+        state["compaction_tokens"] = tokens
     if waits := state_waits(child):
         state["waits"] = waits  # the next gateway goes on waiting for these processes
     if prompts := getattr(child, "_handoff_prompts", None):
@@ -781,6 +784,8 @@ class _ResumedUnit:
         if isinstance(started, (int, float)) and not isinstance(started, bool) and started > 0:
             child._delegate_started_at = float(started)
         child._delegate_tool_count = count
+        if history and type(spec.get("compaction_tokens")) is int:
+            child._handoff_compaction_tokens = spec["compaction_tokens"]
 
     def _attach_transcript(self, index: int, spec: dict, child: Any) -> None:
         path = spec.get("transcript")

@@ -136,8 +136,16 @@ def run_turn_start_compaction(
         messages=messages, active_system_prompt=active_system_prompt,
         conversation_history=conversation_history, current_turn_user_idx=current_turn_user_idx,
     )
-    _idle_compaction(agent, out, system_message, user_message, effective_task_id)
-    _preflight_compression(agent, out, system_message, user_message, effective_task_id)
+    pending = getattr(agent, "__dict__", {}).pop("_handoff_compaction_tokens", None)
+    if pending is not None and agent.compression_enabled:
+        _run_preflight_passes(agent, out, agent.context_compressor, pending, system_message, effective_task_id)
+        out.current_turn_user_idx = _reanchor(agent, out.messages, user_message)
+    else:
+        _idle_compaction(agent, out, system_message, user_message, effective_task_id)
+        if not isinstance(getattr(agent, "_handoff_compaction_tokens", None), int):
+            _preflight_compression(agent, out, system_message, user_message, effective_task_id)
+    if isinstance(getattr(agent, "_handoff_compaction_tokens", None), int):
+        return out
     from agent.turn_proactive_prune import turn_start_cold_prune
 
     turn_start_cold_prune(agent, out, effective_task_id)
@@ -438,6 +446,8 @@ def _run_preflight_passes(
             _preflight_input, system_message, approx_tokens=_preflight_tokens,
             task_id=effective_task_id, trigger="turn_start_threshold",
         )
+        if out.messages is _preflight_input and isinstance(getattr(agent, "_handoff_compaction_tokens", None), int):
+            return
         if out.messages is _preflight_input and compression_skipped_due_to_lock(agent):
             # Lock-skip: another path holds the lock, so this is a DEFER, not proof of
             # incompressibility — don't arm the blocker; stop passes this turn.

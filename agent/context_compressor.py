@@ -3630,7 +3630,8 @@ MATERIAL:
         try:
             if workers == 1:
                 return [_digest(i) for i in range(len(parts))]
-            pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix="compaction-digest")
+            from tools.daemon_pool import DaemonThreadPoolExecutor
+            pool = DaemonThreadPoolExecutor(max_workers=workers, thread_name_prefix="compaction-digest")
             try:
                 futures = [
                     pool.submit(propagate_context_to_thread(carry_aux_thread_state(_digest)), i)

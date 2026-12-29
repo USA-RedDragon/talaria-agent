@@ -404,6 +404,7 @@ class CompressionCommitFence:
     def __init__(self, total_ceiling_seconds: float | None = None) -> None:
         self._lock = threading.Lock()
         self._cancelled = False
+        self.cancelled_for_carry = False
         self._commit_started = False
         # Readable WITHOUT the lock (begin_commit holds it until finish_commit): hosts see a hung commit.
         # Lock-free commit-phase marker (#76354 review F1). ``begin_commit`` RETAINS ``self._lock`` until
@@ -506,12 +507,13 @@ class CompressionCommitFence:
                 cancel_event.set()
             return not self._commit_started
 
-    def try_cancel_before_commit(self) -> Optional[bool]:
+    def try_cancel_before_commit(self, *, for_carry: bool = False) -> Optional[bool]:
         """Non-blocking :meth:`cancel_before_commit`; ``None`` while an active commit owns the fence."""
         if not self._lock.acquire(blocking=False):
             return None
         try:
             if not self._commit_started:
+                self.cancelled_for_carry = for_carry
                 self._cancelled = True
             return not self._commit_started
         finally:
@@ -775,6 +777,8 @@ def _record_stall_interrupted_backoff(
     """Persist a stall-interrupted cooldown after snapshot restore.
     Must run *after* ``_restore_compressor_attempt_state`` so rollback cannot wipe the new row. Returns True
     when the backoff was recorded."""
+    if commit_fence is not None and commit_fence.cancelled_for_carry is True:
+        return False
     if not compression_attempt_stalled(commit_fence=commit_fence, started_at=started_at):
         return False
     compressor = getattr(agent, "context_compressor", None)
@@ -905,7 +909,10 @@ def _retry_compression_on_fallback_chain(
     hard_cancel = getattr(telemetry_agent, "_hard_interrupt_requested", None)
     if callable(getattr(hard_cancel, "is_set", None)) and hard_cancel.is_set():
         return None
+    from agent.turn_boundary_handoff import carrying_child
     for route in _stall_retry_routes(escalate_deterministic, telemetry_agent):
+        if carrying_child(telemetry_agent):
+            return None
         recovered = _run_pinned_compression_retry(
             route, worker=worker, messages=messages, system_prompt_fallback=system_prompt_fallback,
             idle_timeout_seconds=idle_timeout_seconds, total_ceiling_seconds=total_ceiling_seconds,
@@ -1012,10 +1019,19 @@ def _run_pinned_compression_retry(
 
 
 def _await_worker_within_budget(
-    future: Any, fence: CompressionCommitFence, *, idle: float, ceiling: float, wait_started: float
+    future: Any, fence: CompressionCommitFence, *, idle: float, ceiling: float, wait_started: float,
+    wake: threading.Event | None = None, agent: Any = None,
 ) -> tuple[bool, Any]:
-    """Poll ``future`` under the idle budget + ceiling; ``(True, result)`` when it settled."""
+    """Wait for completion, carry or budget exhaustion; only a settled worker supplies a result."""
+    from agent.turn_boundary_handoff import carrying_child
+
+    if wake is not None:
+        future.add_done_callback(lambda _: wake.set())
     while True:
+        if wake is not None:
+            wake.clear()
+            if not future.done() and carrying_child(agent):
+                return False, None
         # The fence deadline moves: prompt reading on llama-server pushes it back.
         remaining_ceiling = (fence.deadline_monotonic or wait_started + ceiling) - time.monotonic()
         if remaining_ceiling <= 0:
@@ -1024,6 +1040,10 @@ def _await_worker_within_budget(
         since_progress = fence.seconds_since_progress()
         wait_slice = min(max(idle - since_progress, 0.005), remaining_ceiling)
         try:
+            if wake is not None and not future.done():
+                if wake.wait(wait_slice):
+                    continue
+                wait_slice = 0
             return True, future.result(timeout=wait_slice)
         except concurrent.futures.TimeoutError:
             # Aliases builtin TimeoutError (3.11+): also fires when the WORKER died with one (#63892).
@@ -1084,14 +1104,14 @@ def _await_in_flight_commit(
             continue
 
 
-def _cancel_or_join_worker(fence: CompressionCommitFence) -> bool:
+def _cancel_or_join_worker(fence: CompressionCommitFence, *, for_carry: bool = False) -> bool:
     """Cancel pre-commit; ``False`` when an admitted commit owns the fence (caller waits)."""
     while True:
         # begin_commit holds the fence lock until finish_commit, so try_cancel spins
         # forever on a hung commit; lock-free marker makes the overrun loop reachable.
         if fence.commit_in_flight:
             return False
-        cancelled = fence.try_cancel_before_commit()
+        cancelled = fence.try_cancel_before_commit(for_carry=for_carry)
         if cancelled is not None:
             return cancelled
         # Fence is held only transiently here, but that window rides SessionDB write
@@ -1272,6 +1292,8 @@ def run_compress_context_with_progress_timeout(
             )
             if recovered is not None:
                 return recovered
+        if carrying_child(telemetry_agent):
+            return messages, _resolve_fallback_prompt()
         if on_timeout is not None:
             with _swallow('compress_context timeout callback failed', exc_info=True):
                 on_timeout(idle, waited, since_progress)
@@ -1282,10 +1304,26 @@ def run_compress_context_with_progress_timeout(
             )
         return messages, _resolve_fallback_prompt()
 
+    from agent.interrupt_control import interrupt_wakeup
+    from agent.turn_boundary_handoff import carrying_child
+
     try:
-        settled, result = _await_worker_within_budget(
-            future, fence, idle=idle, ceiling=ceiling, wait_started=wait_started
-        )
+        with interrupt_wakeup(telemetry_agent) as wake:
+            carry = {"agent": telemetry_agent, "wake": wake} if wake is not None else {}
+            settled, result = _await_worker_within_budget(
+                future, fence, idle=idle, ceiling=ceiling, wait_started=wait_started, **carry,
+            )
+        if not settled and carrying_child(telemetry_agent):
+            if _cancel_or_join_worker(fence, for_carry=True):
+                future.cancel()
+                fence.release_cancelled_compression_lock()
+                handled_exit = True
+                return messages, _resolve_fallback_prompt()
+            result = _await_in_flight_commit(
+                future, ceiling=ceiling, wait_started=wait_started, on_commit_overrun=on_commit_overrun,
+            )
+            handled_exit = True
+            return result
         if settled:
             handled_exit = True
             # The deadline is visible to the worker as well as the host. A cooperative summary call can
@@ -2972,7 +3010,9 @@ def _run_summary_dispatch(
                 _mark_compressor_working_attempt(agent.context_compressor, attempt_generation)
                 compressed = compress_fn(messages, **compress_kwargs)
                 # Freeze a hard stop that arrived after the last provider attempt but before session state rotates.
-                if hard_cancel_event is not None and hard_cancel_event.is_set():
+                if (hard_cancel_event is not None and hard_cancel_event.is_set()) or (
+                    commit_fence is not None and commit_fence.cancelled_for_carry
+                ):
                     raise AuxiliaryExplicitCancellation()
     finally:
         _COMPRESSOR_ATTEMPT_GENERATION.reset(_attempt_ctx_token)
@@ -3839,7 +3879,7 @@ def _run_summary_phase(
         )
     except AuxiliaryExplicitCancellation:
         try:
-            attempt.restore_compressor(agent.context_compressor)
+            attempt.restore_compressor(agent.context_compressor, commit_fence)
         except BaseException as _rollback_exc:
             # Compensation failure must surface, but it must not strand the
             # session lease or retain an in-memory transcript mutation.
@@ -3899,8 +3939,10 @@ class _Attempt:
     durable_cooldown_authoritative: Optional[bool] = None
     durable_cooldown_state: Optional[dict[str, Any]] = None
 
-    def restore_compressor(self, compressor: Any) -> None:
-        """Roll the compressor back to this attempt's snapshot (durable cooldown included)."""
+    def restore_compressor(self, compressor: Any, fence: Optional[CompressionCommitFence]) -> None:
+        """Do not roll back durable cooldown after ownership passes to a successor."""
+        if fence is not None and fence.cancelled_for_carry:
+            return
         _restore_compressor_attempt_state(
             compressor, self.snapshot, durable_cooldown_authoritative=self.durable_cooldown_authoritative,
             durable_cooldown_state=self.durable_cooldown_state, attempt_generation=self.generation,
@@ -3954,7 +3996,7 @@ def _route_codex_compaction(
 ) -> tuple[list, str]:
     """Codex owns the real thread: run its own compact under the commit fence bracket."""
     if commit_fence is not None and not commit_fence.begin_commit(getattr(agent, "_hard_interrupt_requested", None)):
-        attempt.restore_compressor(agent.context_compressor)
+        attempt.restore_compressor(agent.context_compressor, commit_fence)
         _emit_bypassed_attempt_telemetry(
             agent, attempt.started_at, commit_status="aborted", failure_class="commit_fence_cancelled",
             approx_tokens=approx_tokens, route="codex_app_server", attempt_seed=attempt.seed,
@@ -4170,7 +4212,7 @@ def compress_context(
         if commit_fence is not None:
             _commit_fence_entered = commit_fence.begin_commit(_hard_cancel_event)
             if not _commit_fence_entered:
-                attempt.restore_compressor(agent.context_compressor)
+                attempt.restore_compressor(agent.context_compressor, commit_fence)
                 _restore_messages_snapshot(messages, messages_before_compression)
                 logger.info(
                     "Compression commit cancelled before session mutation (session=%s).", agent.session_id or "none"

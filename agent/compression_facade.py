@@ -307,6 +307,8 @@ class CompressionFacadeMixin:
                     fence_registration_lock=fence_registration_lock,
                     idle_timeout=idle_timeout, total_ceiling=total_ceiling, approx_tokens=approx_tokens,
                 )
+                if registration.fence.cancelled_for_carry:
+                    self._handoff_compaction_tokens = approx_tokens or 0
             _mirror_result_onto_live_lists(self, result, messages, direct_path=direct_path)
             _rebind_caller_session_context(self)
             return result

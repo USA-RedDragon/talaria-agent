@@ -158,6 +158,9 @@ class _Recovery(OverflowVerdict):
             overflow_reason=self.overflow_reason,
         )
         if self.messages is before:
+            from agent.turn_boundary_handoff import carrying_child
+            if carrying_child(agent):
+                return self.done("handoff")
             deferred = None
             if compression_skipped_due_to_lock(agent):
                 deferred = _compression_deferred_result(agent, self.messages, self.api_call_count)
