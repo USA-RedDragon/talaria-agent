@@ -266,9 +266,33 @@ class _Index:
         rp = self.covered_by.get(p, p)
         return rp if rp in self.pos else None
 
+    def _refresh_roots(self, entries, rows):
+        updates = []
+        for path, row in rows.items():
+            slot = self.slot(path)
+            if slot is None or 'covered' in row or 'size' not in row:
+                return False
+            old = entries[slot]
+            if self.live.get(path) is not old or old.get('dir') is not row.get('dir'):
+                return False
+            if 'covered' in old:
+                row = {**row, 'covered': old['covered']}
+            expected = {**old, 'size': row['size']}
+            if 'checked' in row:
+                expected['checked'] = row['checked']
+            if row != expected:
+                return False
+            updates.append((slot, path, row))
+        for slot, path, row in updates:
+            entries[slot] = self.index[path] = self.live[path] = row
+        self.clear.clear()
+        return True
+
     def replace(self, entries: list, rows: dict, drops: set, added: tuple = (), uncover: frozenset = frozenset()) -> bool:
         """Swap changed rows (path -> row), drop rows (path, time) and append new rows, recompacting only the roots
         they touch, as ``_compact_entries`` of the whole ledger would; False when it cannot tell."""
+        if self.unique and not (added or drops or uncover) and self._refresh_roots(entries, rows):
+            return True
         touched: set[str] = set()
         new = [e.get("path") for e in added]
         if len(set(new)) != len(new) or any(not isinstance(p, str) or p in self.index or p in rows for p in new):

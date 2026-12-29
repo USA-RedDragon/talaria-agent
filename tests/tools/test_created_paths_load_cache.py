@@ -212,6 +212,36 @@ def test_a_trace_batch_compacts_once_and_reloads_with_provenance(monkeypatch, tm
     assert row['covered'][0]['by'] == 'chat'
 
 
+def test_size_refresh_keeps_covered_children_in_place(monkeypatch, tmp_path):
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    data = _record(tmp_path, 100)
+    root = data['entries'][0]
+    for i, child in enumerate(data['entries'][1:]):
+        child['path'] = f"{root['path']}/{i}"
+    cp._save('chat', data)
+    before = cp._ledger('chat').data['entries'][0]
+    rebuilt = []
+    original = cp._compact_entries
+
+    def counted(rows, *args):
+        rebuilt.append(len(rows))
+        return original(rows, *args)
+
+    monkeypatch.setattr(cp, '_compact_entries', counted)
+    with cp._editing('chat') as edit:
+        edit.row(before).update(size=42, checked=99)
+    after = cp._ledger('chat').data['entries'][0]
+    assert after['size'] == 42
+    assert before['size'] == 99
+    assert not rebuilt
+    assert after['covered'] is before['covered']
+    cp._LOADED.pop('chat')
+    assert cp.load('chat')['entries'] == [after]
+    with cp._editing('chat') as edit:
+        edit.row(edit.data['entries'][0])['exists'] = False
+    assert len(cp.load_listing('chat')['entries']) == 99
+
+
 def test_listing_reuses_unchanged_rows_across_journal_edits(monkeypatch, tmp_path):
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     data = _record(tmp_path, 4)
