@@ -144,6 +144,7 @@ class CpuSampler:
         if not moved:
             return
         frames = sys._current_frames()
+        frames.pop(threading.get_ident(), None)
         for ident, used in moved.items():
             group = thread_group(names[ident][0])
             self.groups[group] += used

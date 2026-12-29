@@ -272,3 +272,43 @@ def test_sample_unscoped_worker_before_first_phase_without_double_charging():
     sampler.sample()
     elapsed = cpu() - before + phase_cpu.snapshot()["test.worker.late"]["cpu_ns"]
     assert abs(elapsed - spent[0]) < 3_000_000
+
+def test_sample_does_not_pin_completed_worker_frames_until_collection():
+    import gc
+    import weakref
+
+    class Payload:
+        pass
+
+    sampler = cpu_sampler.CpuSampler()
+    refs = []
+    ready = threading.Event()
+    release = threading.Event()
+
+    def worker():
+        payload = Payload()
+        refs.append(weakref.ref(payload))
+        ready.set()
+        release.wait(5)
+
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        for _ in range(8):
+            ready.clear()
+            release.clear()
+            thread = threading.Thread(target=worker)
+            thread.start()
+            try:
+                assert ready.wait(5)
+                ident = thread.ident
+                sampler._charge({ident: 0.01}, {ident: ("busy", thread.native_id)})
+            finally:
+                release.set()
+                thread.join(5)
+            assert not thread.is_alive()
+        assert len(sampler.recent) == len(refs)
+        assert sum(ref() is not None for ref in refs) == 0
+    finally:
+        if enabled:
+            gc.enable()
