@@ -13,10 +13,9 @@ import pytest
 
 import hermes_yaml as yaml
 from agent.secret_scope import current_secret_scope, get_secret, reset_secret_scope, set_secret_scope
-from cron import jobs
+from cron import jobs, scheduler
 from cron.execution_identity import enter_cron_execution, exit_cron_execution
 from cron.plugin_api import AmbiguousJobReference, delivery_platforms, ensure_named_job
-from cron.scheduler import CronSchedulerRegistrationError
 from hermes_cli.plugin_validate import validate_plugin_dir
 from hermes_constants import get_hermes_home
 
@@ -143,11 +142,11 @@ def test_failed_first_registration_keeps_the_job_and_the_next_call_registers_it(
     provider = make_cron_provider(register_job=register)
     monkeypatch.setattr("cron.scheduler_provider.resolve_cron_scheduler", lambda: provider)
 
-    with pytest.raises(CronSchedulerRegistrationError) as failed:
+    with pytest.raises(scheduler.CronSchedulerRegistrationError) as failed:
         ensure_named_job("follow-up", prompt="check in", schedule="every 1h")
     [stored] = _all_jobs()
     assert failed.value.job["id"] == stored["id"]
-    with pytest.raises(CronSchedulerRegistrationError) as still_down:  # the saved job, same error
+    with pytest.raises(scheduler.CronSchedulerRegistrationError) as still_down:  # the saved job, same error
         ensure_named_job("follow-up", prompt="check in", schedule="every 1h")
     assert still_down.value.job["id"] == stored["id"]
     assert isinstance(still_down.value.cause, OSError)
@@ -469,7 +468,7 @@ def test_result_holds_only_platform_names(home_channels):
 def test_plugin_importing_the_module_gets_no_private_import_warning(tmp_path):
     from cron.plugin_api import CronSchedulerRegistrationError as PublicRegError
 
-    assert PublicRegError is CronSchedulerRegistrationError
+    assert PublicRegError is scheduler.CronSchedulerRegistrationError
     plugin = tmp_path / "follow_up"
     plugin.mkdir()
     (plugin / "plugin.yaml").write_text(
