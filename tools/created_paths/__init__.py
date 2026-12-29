@@ -44,6 +44,7 @@ import fcntl
 import functools
 import json
 import logging
+import math
 import os
 import posixpath
 import re
@@ -437,6 +438,8 @@ class _Ledger:
     def inherit_lanes(self, prior: Optional[_Ledger]) -> _Ledger:
         if prior is not None and self.data["entries"] is prior.data["entries"]:
             self.live_by_creator = prior.live_by_creator
+            if "recorded_times" in prior.__dict__:
+                self.recorded_times = prior.recorded_times
             if self.data.get("tree") is prior.data.get("tree"):
                 self.lane_rows = prior.lane_rows
         return self
@@ -459,6 +462,10 @@ class _Ledger:
         with _LOADED_LOCK:
             ix, self.ix = self.ix, None
         return ix
+
+    @functools.cached_property
+    def recorded_times(self) -> list[float]:
+        return sorted(t for t in cold.recorded_times(self.data["entries"]) if not math.isnan(t))
 
     @functools.cached_property
     def live_roots(self) -> tuple[frozenset, frozenset, list]:
@@ -492,7 +499,8 @@ def load(key: str) -> dict:
 def count_since(key: str, since: float) -> int:
     """How many of the chat's rows were recorded at or after ``since``, read from the loaded ledger without
     copying it."""
-    return sum(1 for e in _snapshot(key)["entries"] if isinstance(e, dict) and float(e.get("time") or 0.0) >= since)
+    times = _ledger(key).recorded_times
+    return 0 if since != since else len(times) - bisect.bisect_left(times, since)
 
 
 def _clone_json(value):

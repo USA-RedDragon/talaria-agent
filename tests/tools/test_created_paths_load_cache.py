@@ -15,6 +15,44 @@ def _write(key, data):
     path.write_text(json.dumps(data), encoding="utf-8")
 
 
+def test_progress_counts_reuse_top_level_times_without_thawing_history(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(cp.cold, "MIN_ROWS", 1)
+    data = _record(tmp_path, 8)
+    for row, value in zip(data["entries"], (7, 2, None, 7, "4.5", "NaN", 0, 8)):
+        row.update(time=value, exists=False)
+    root, child = data["entries"][-2:]
+    root["exists"] = child["exists"] = True
+    child["path"] = root["path"] + "/child"
+    data["log"] = "progress"
+    _write("chat", data)
+    ledger = cp._ledger("chat")
+    assert len(ledger.data["entries"]) == 7
+    with monkeypatch.context() as checked:
+        original = cp.cold.read
+
+        def no_thaw(raw):
+            assert not isinstance(raw, tuple)
+            return original(raw)
+
+        checked.setattr(cp.cold, "read", no_thaw)
+        assert cp.count_since("chat", 7) == 2
+
+        def no_rescan(rows):
+            raise AssertionError("rescanned")
+
+        checked.setattr(cp.cold, "stored", no_rescan)
+        assert cp.count_since("chat", 4.5) == 3
+        assert cp.count_since("chat", 0) == 6
+        assert cp.count_since("chat", float("nan")) == 0
+    assert cp.record(SimpleNamespace(session_id="chat"), [{"path": f"{tmp_path}/new"}], "write_file")
+    assert cp.count_since("chat", 7) == 3
+    _write("chat", _record(tmp_path, 3))
+    assert cp.count_since("chat", 7) == 0
+
+
 def test_large_snapshot_shares_repeated_metadata_but_loads_are_independent(monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     data = _record(tmp_path, 2000)

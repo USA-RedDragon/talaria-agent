@@ -41,6 +41,18 @@ def exists(raw):
     return raw[1] if type(raw) is tuple else raw.get("exists", True)
 
 
+def recorded_times(entries):
+    for row in stored(entries):
+        if type(row) is tuple:
+            keys, values = row[-2:]
+            value = values[keys.index("time")] if "time" in keys else None
+        elif isinstance(row, dict):
+            value = row.get("time")
+        else:
+            continue
+        yield float(value or 0.0)
+
+
 def children(raw):
     return () if type(raw) is tuple else stored(raw.get("covered", ()))
 
