@@ -432,11 +432,16 @@ class _Ledger:
     lane_memo: dict = field(default_factory=dict, repr=False, compare=False)
     lane_rows: dict = field(default_factory=dict, repr=False, compare=False)
     live_by_creator: Optional[cold.LiveByCreator] = field(default=None, repr=False, compare=False)
+    listing_rows: tuple = field(default=(), repr=False, compare=False)
     packed_counts: bool = False
     durable: bool = False
 
     def inherit_lanes(self, prior: Optional[_Ledger]) -> _Ledger:
+        if prior is not None:
+            self.listing_rows = prior.listing_rows
         if prior is not None and self.data["entries"] is prior.data["entries"]:
+            if self.data.get("names") is prior.data.get("names") and "listing" in prior.__dict__:
+                self.listing = prior.listing
             self.live_by_creator = prior.live_by_creator
             if "recorded_times" in prior.__dict__:
                 self.recorded_times = prior.recorded_times
@@ -480,9 +485,18 @@ class _Ledger:
     @functools.cached_property
     def listing(self):
         live = uncovered_entries([e for e in cold.stored(self.data["entries"]) if isinstance(e, dict) and e.get("path")])
-        return _freeze({"names": self.data["names"], "entries": [
-            {k: v for k, v in row.items() if k != "covered"} for row in live
-        ]})
+        previous = {id(source): frozen for source, frozen in self.listing_rows}
+        rows = []
+        reusable = []
+        for row in live:
+            frozen = previous.get(id(row))
+            if frozen is None:
+                frozen = _freeze({k: v for k, v in row.items() if k != "covered"})
+            if "covered" not in row:
+                reusable.append((row, frozen))
+            rows.append(frozen)
+        self.listing_rows = tuple(reusable)
+        return MappingProxyType({"names": _freeze(self.data["names"]), "entries": tuple(rows)})
 
 
 _LOADED: dict[str, _Ledger] = {}

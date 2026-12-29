@@ -212,6 +212,28 @@ def test_a_trace_batch_compacts_once_and_reloads_with_provenance(monkeypatch, tm
     assert row['covered'][0]['by'] == 'chat'
 
 
+def test_listing_reuses_unchanged_rows_across_journal_edits(monkeypatch, tmp_path):
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    data = _record(tmp_path, 4)
+    data['entries'][1]['decision'] = {'action': 'keep', 'reason': 'first'}
+    cp._save('chat', data)
+    initial = cp.load_listing('chat')
+    with cp._editing('chat') as edit:
+        edit.set['finished'] = ['child']
+    assert cp.load_listing('chat') is initial
+    with cp._editing('chat') as edit:
+        edit.set['names'] = {'child': 'renamed'}
+        edit.row(edit.data['entries'][1])['decision']['reason'] = 'second'
+        edit.row(edit.data['entries'][0])['exists'] = False
+    revised = cp.load_listing('chat')
+    assert initial['entries'][1]['decision']['reason'] == 'first'
+    assert revised['entries'][0]['decision']['reason'] == 'second'
+    assert revised['names'] == {'child': 'renamed'}
+    assert revised['entries'][1] is initial['entries'][2]
+    cp._LOADED.pop('chat')
+    assert revised == cp.load_listing('chat')
+
+
 def test_listing_shares_only_immutable_visible_data(monkeypatch, tmp_path):
     import pytest
 
