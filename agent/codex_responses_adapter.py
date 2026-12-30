@@ -682,17 +682,23 @@ _attempt = threading.local()
 
 
 @contextmanager
-def consume_converted_input():
-    """Only the synchronous turn builder owns its intermediate Responses input list."""
+def consume_converted_input(replay_cache=None):
+    """Lend replay rows only to the synchronous Codex builder. The only in-place
+    edit allowed there is idempotent surrogate repair; preflight detaches every
+    output before middleware and hooks see it.
+    """
     missing = object()
     previous = getattr(_attempt, "input", missing)
+    prior_cache = getattr(_attempt, "replay_cache", None)
+    _attempt.replay_cache = replay_cache
     _attempt.input = None
     try:
         yield
     finally:
         if previous is missing:
-            del _attempt.input
+            del _attempt.input, _attempt.replay_cache
         else:
+            _attempt.replay_cache = prior_cache
             _attempt.input = previous
 
 
@@ -764,12 +770,14 @@ def _chat_messages_to_responses_input(
     else:
         from agent.codex_round import RequestPrefix
 
+        borrow = (replay_cache is getattr(_attempt, "replay_cache", None)
+                  and current_issuer_kind == "codex_backend" and not native_compaction_eligible)
         key = (replay_scope, current_issuer_kind, current_issuer_model, replay_encrypted_reasoning,
-               drop_replay_item_ids, native_compaction_eligible)
+               drop_replay_item_ids, native_compaction_eligible, borrow)
         prefix = RequestPrefix(replay_cache, "replay", key, messages)
         if prefix.state:
             start = prefix.start
-            items = prefix.copy_output()
+            items = prefix.output.copy() if borrow else prefix.copy_output()
             sources, seen, ids = prefix.state
             item_sources = [messages[i] for i in sources]
             seen_item_ids = seen.copy()

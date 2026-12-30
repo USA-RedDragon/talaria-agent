@@ -48,7 +48,9 @@ def message_fingerprint(msg: Any) -> Optional[str]:
     return hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()
 
 
-def _cached_fingerprints(messages: list[dict[str, Any]], base_count: int, round_cache: dict) -> list:
+def _cached_fingerprints(
+    messages: list[dict[str, Any]], base_count: int, round_cache: dict, start: int, remaining: int, text_budget: int,
+) -> tuple[list, int, int]:
     """Budget borrowed immutable content separately from detached structure, up to 1M tokens of wide text."""
     from sys import getsizeof
 
@@ -56,11 +58,9 @@ def _cached_fingerprints(messages: list[dict[str, Any]], base_count: int, round_
 
     matches = assembly_prefix_matcher()
     previous = round_cache.get("usage_prefix", ())
-    entries = []
+    entries = previous[:start] if start else []
     fps = []
-    remaining = _PREFIX_BYTES
-    text_budget = _PREFIX_TEXT_BYTES
-    for index, msg in enumerate(messages[:min(base_count, _PREFIX_ROWS)]):
+    for index, msg in enumerate(messages[start:min(base_count, _PREFIX_ROWS)], start):
         if type(msg) is not dict:
             phase_cpu.cache_event("usage_digest.skip_unsupported")
             break
@@ -90,7 +90,7 @@ def _cached_fingerprints(messages: list[dict[str, Any]], base_count: int, round_
         if base_count > _PREFIX_ROWS:
             phase_cpu.cache_event("usage_digest.skip_items")
     round_cache["usage_prefix"] = entries
-    return fps
+    return fps, remaining, text_budget
 
 
 def _same_prefix(previous, messages):
@@ -119,35 +119,51 @@ def _priced_prefix_fingerprint(
     """
     if base_count <= 0 or len(messages) < base_count:
         return None
+    start = 0
+    fps = []
+    remaining, text_budget = _PREFIX_BYTES, _PREFIX_TEXT_BYTES
     if type(round_cache) is dict:
         limits = _PREFIX_ROWS, _PREFIX_BYTES, _PREFIX_TEXT_BYTES
-        saved_limits, digest = round_cache.get("usage_digest", (None, None))
+        saved = round_cache.get("usage_digest")
         previous = round_cache.get("usage_prefix", ())
-        if saved_limits is not None:
-            if saved_limits != limits:
+        if saved is not None:
+            if saved[0] != limits:
                 phase_cpu.cache_event("usage_digest.invalidate_limits")
-            elif len(previous) != base_count:
+            elif len(previous) > base_count:
                 phase_cpu.cache_event("usage_digest.invalidate_length")
             elif not _same_prefix(previous, messages):
                 phase_cpu.cache_event("usage_digest.invalidate_revision")
-            else:
+            elif len(previous) == base_count:
                 phase_cpu.cache_event("usage_digest.hit")
-                return digest
+                return saved[1]
+            else:
+                start = len(previous)
+                _, _, prefix, remaining, text_budget = saved
         phase_cpu.cache_event("usage_digest.miss")
         round_cache.pop("usage_digest", None)
-        fps = _cached_fingerprints(messages, base_count, round_cache)
-    else:
-        fps = []
-    for msg in messages[len(fps):base_count]:
+        fps, remaining, text_budget = _cached_fingerprints(
+            messages, base_count, round_cache, start, remaining, text_budget,
+        )
+    for msg in messages[start + len(fps):base_count]:
         fp = message_fingerprint(msg)
         if not fp:
             return None
         role = msg.get("role") if isinstance(msg, dict) else None
         fps.append((role, fp))
-    raw = json.dumps(fps, separators=(",", ":"), ensure_ascii=True)
-    digest = hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()
-    if type(round_cache) is dict and len(round_cache["usage_prefix"]) == base_count:
-        round_cache["usage_digest"] = limits, digest
+    raw = json.dumps(fps, separators=(",", ":"), ensure_ascii=True).encode("utf-8", "replace")
+    if type(round_cache) is not dict:
+        return hashlib.sha256(raw).hexdigest()
+    if start:
+        prefix = prefix.copy()
+        prefix.update(b",")
+        prefix.update(raw[1:-1])
+    else:
+        prefix = hashlib.sha256(raw[:-1])
+    complete = prefix.copy()
+    complete.update(b"]")
+    digest = complete.hexdigest()
+    if len(round_cache["usage_prefix"]) == base_count:
+        round_cache["usage_digest"] = limits, digest, prefix, remaining, text_budget
     return digest
 
 

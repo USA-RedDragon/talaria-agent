@@ -1177,6 +1177,43 @@ def test_preflight_releases_converted_items_but_not_overrides(replay, monkeypatc
     assert observe(baseline["input"], sanitize_harmony_tokens=True) == baseline["input"]
 
 
+@pytest.mark.parametrize("native", [None, "on"])
+def test_codex_owned_replay_only_allocates_new_items(replay, monkeypatch, native):
+    from agent import codex_responses_adapter as adapter
+
+    if native is None:
+        monkeypatch.delenv("TALARIA_NATIVE_ROUND", raising=False)
+    else:
+        monkeypatch.setenv("TALARIA_NATIVE_ROUND", native)
+    agent, _, _ = replay
+    rows = history()
+    cache = agent._codex_round_cache
+    request(agent, rows)
+    previous = cache["prompt_marker"]["replay"][2]
+    allocated = []
+    preflight = adapter._preflight_codex_input_items
+
+    def observe(items, **kwargs):
+        shared = sum(a is b for a, b in zip(previous, items))
+        allocated.append(len(items) - shared)
+        return preflight(items, **kwargs)
+
+    monkeypatch.setattr(adapter, "_preflight_codex_input_items", observe)
+    rows.extend(tool_round(200))
+    packet = request(agent, rows)[0]
+    assert allocated == [3]
+    expected = json.dumps(packet["input"])
+    packet["input"][0]["content"][0]["text"] = "hook edit"
+    packet["input"][2]["arguments"] = "{}"
+    assert json.dumps(request(agent, rows)[0]["input"]) == expected
+    agent._force_ascii_payload = True
+    request(agent, rows)
+    agent._force_ascii_payload = False
+    warm = request(agent, rows)
+    agent._codex_round_cache = None
+    assert warm == request(agent, rows)
+
+
 def test_input_ownership_ends_on_error_and_restores_outer_attempt():
     from agent import codex_responses_adapter as adapter
 
@@ -1329,6 +1366,33 @@ def test_post_tool_prune_prices_only_revised_rows(replay, monkeypatch):
         assert check().messages is rows
         assert bool(scans) == (index % 2 == 0)
         assert len(priced) <= 1
+
+
+def test_appending_usage_anchor_encodes_only_new_rows(monkeypatch):
+    from agent import usage_anchor
+
+    rows = history()
+    cache = {}
+    capture = usage_anchor.capture_usage_anchor
+    capture(205000, 350, rows, round_cache=cache)
+    encoded = []
+    dumps = json.dumps
+
+    def observe(value, **kwargs):
+        if type(value) is list:
+            encoded.append(len(value))
+        return dumps(value, **kwargs)
+
+    monkeypatch.setattr(json, "dumps", observe)
+    for step in range(3):
+        rows.extend(tool_round(200 + step))
+        expected = capture(205000, 350, rows)
+        encoded.clear()
+        assert capture(205000, 350, rows, round_cache=cache) == expected
+        assert encoded == [2]
+    rows[1]["tool_calls"][0]["function"]["arguments"] = "{}"
+    rows.extend(tool_round(203))
+    assert capture(205000, 350, rows, round_cache=cache) == capture(205000, 350, rows)
 
 
 def test_usage_anchor_skips_unchanged_prefix_digest(monkeypatch):

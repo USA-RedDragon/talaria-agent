@@ -147,7 +147,12 @@ def build_request_payload(
     observe_request_tools(agent, tools_for_api)
     if agent.api_mode == "codex_responses":
         from agent.codex_responses_adapter import consume_converted_input
-        scope = consume_converted_input()
+        cache = getattr(agent, "_codex_round_cache", None)
+        replay = None
+        if (type(cache) is dict and agent.provider == "openai-codex"
+                and not agent._force_ascii_payload and agent._is_codex_backend()):
+            replay = cache.setdefault("prompt_marker", {})
+        scope = consume_converted_input(replay)
     else:
         scope = nullcontext()
     stage("kwargs")
