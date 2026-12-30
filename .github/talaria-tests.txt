@@ -935,6 +935,7 @@ tests/hermes_cli/test_whatsapp_dashboard_repair.py
 tests/hermes_cli/test_worktree_command.py
 tests/installation/test_installer_common.py
 tests/persistence_sqlite/authority/test_session_turn_lease.py
+tests/persistence_sqlite/conversation/test_picker_facts_plan.py
 tests/persistence_sqlite/conversation/test_system_prompt_storage.py
 tests/persistence_sqlite/conversation_store/test_compaction_authorship.py
 tests/persistence_sqlite/conversation_store/test_delegate_cascade.py

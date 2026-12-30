@@ -275,7 +275,7 @@ def picker_facts_revision(holder, session_ids, *, resolve=False):
     facts = """
         SELECT json_group_array(json_array(id, row_revision, message_revision)) FROM (
             SELECT s.id, r.compact_revision AS row_revision, m.revision AS message_revision FROM {ids}
-            JOIN sessions s ON s.id = {id} LEFT JOIN session_row_revisions r ON r.session_id = s.id
+            CROSS JOIN sessions s ON s.id = {id} LEFT JOIN session_row_revisions r ON r.session_id = s.id
             LEFT JOIN session_listing_revisions m ON m.session_id = s.id ORDER BY s.id)
     """
     if resolve:
