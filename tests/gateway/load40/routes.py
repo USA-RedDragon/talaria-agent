@@ -33,3 +33,14 @@ class Routes(DelegationProvider):
 
 def register(ctx):
     ctx.register_delegation_provider(Routes())
+    if os.environ.get("LOAD40_CHILD_HISTORY"):
+        from .child_history import seed
+        from tools.delegate_tool_child_run import _ChildRun
+
+        original = _ChildRun.seed_workspace
+
+        def seed_workspace(run):
+            original(run)
+            seed(run)
+
+        _ChildRun.seed_workspace = seed_workspace

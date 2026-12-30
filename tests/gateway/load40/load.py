@@ -46,6 +46,8 @@ def setup():
     route.mkdir(parents=True)
     shutil.copyfile("/fixture/routes.py", route / "__init__.py")
     (route / "plugin.yaml").write_text('name: load40\nversion: "1.0"\n')
+    if RESUME:
+        shutil.copyfile("/fixture/child_history.py", route / "child_history.py")
     plugins = {"enabled": ["load40"]}
     if LIVE:
         plugins["entries"] = {
@@ -220,6 +222,7 @@ async def serve_providers(server, env):
     (slot / ".credentials.json").write_text("{}")
     env.update(
         LOAD40_LIVE_PROVIDERS="1",
+        LOAD40_CHILD_HISTORY="1" if RESUME else "",
         SSL_CERT_FILE=cert,
         CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND="/fixture/claude",
         CLAUDE_ACCOUNTS_ROOT="/work/accounts",
@@ -265,6 +268,8 @@ LIVE = "--live-providers" in sys.argv
 assert not LIVE or "--plugins" in sys.argv
 COALESCE = "--coalesce" in sys.argv
 assert not COALESCE or LIVE
+RESUME = "--child-history" in sys.argv
+assert not RESUME or (LIVE and "--checkpoint" in sys.argv)
 CHECKPOINT = "--checkpoint" in sys.argv
 BIG = "--big-parent" in sys.argv
 FINISHED = "--finished" in sys.argv
@@ -412,6 +417,11 @@ async def model(request):
                     )
             else:
                 assert kind == ("claude" if lane % 2 else "codex"), (lane, kind)
+            if RESUME:
+                assert 420_000 <= len(raw) <= 570_000, (lane, turn, len(raw))
+                assert f"load40-summary-{lane:02d}".encode() in raw
+                assert b"load40-prior-generation" not in raw
+                assert f"load40-tail-{lane:02d}".encode() in raw
             arrivals.append((CLOCK(), lane, turn, len(raw)))
             if turn:
                 last = messages[-4:]
@@ -673,6 +683,9 @@ def seed_checkpoints():
                 for i in range(0 if FINISHED else 5000)
             ),
         )
+        if RESUME:
+            # Already archived by the real pre-turn compaction.
+            return
         db.executemany(
             "INSERT INTO messages(session_id,role,content,timestamp,active,message_uid) VALUES (?,?,?,?,0,?)",
             (
@@ -736,7 +749,14 @@ def verify(sid):
     ).fetchall()
     seen = set()
     lanes = {}
+    prior = set()
     for child, uid, name, content in rows:
+        if RESUME and uid.startswith("seed-"):
+            _, lane, n = uid.split("-")
+            assert name == "read_file" and lanes.setdefault(int(lane), child) == child
+            assert (lane, n) not in prior
+            prior.add((lane, n))
+            continue
         lane, turn = map(int, uid.split("_")[-2:])
         assert lanes.setdefault(lane, child) == child
         expected, params = call(lane, turn)
@@ -786,7 +806,14 @@ def verify(sid):
     assert seen == {
         (lane, t) for lane in range(LANES) for t in range((WARM + DURATION) // PERIOD)
     }, len(seen)
-    return len(rows)
+    if RESUME:
+        assert prior == {(str(i), str(n)) for i in range(LANES) for n in range(112)}
+        for child in lanes.values():
+            assert db.execute(
+                "SELECT sum(active=0 AND compacted=1),sum(active=1 AND _compressed_summary=1) FROM messages WHERE session_id=?",
+                (child,),
+            ).fetchone() == (512, 1)
+    return len(seen)
 
 
 def report(pid, sid, samples):
@@ -918,6 +945,7 @@ async def workload(group, proc, viewers, sid, resume):
     if PICKER:
         result["picker"] = "recent-ids" if RECENT else "deep"
     result["checkpoint"] = CHECKPOINT
+    result["child_history"] = RESUME
     result["coalesce"] = COALESCE
     result["live_providers"] = LIVE
     if LIVE:
