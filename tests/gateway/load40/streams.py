@@ -1,0 +1,167 @@
+import json
+from random import Random
+
+
+_WORDS = "river cedar stone trail ridge lake field coast path north grove point".split()
+
+
+def _words(rng, count):
+    first, *rest = rng.choices(_WORDS, k=count)
+    return [first.capitalize(), *(" " + word for word in rest)]
+
+
+def _arguments(args, rng):
+    value = json.dumps(args, separators=(",", ":"), sort_keys=True)
+    if len(value) < 12:
+        value = value[:-1].ljust(11) + "}"
+    start = 0
+    while len(value) - start > 32:
+        end = start + rng.randint(12, min(32, len(value) - start - 12))
+        yield value[start:end]
+        start = end
+    yield value[start:]
+
+
+def frames(kind, lane, turn, name, args):
+    key = f"{kind}_{lane}_{turn}"
+    rng = Random(key)
+    thinking = _words(rng, 100)
+    text = _words(rng, 120)
+    arguments = list(_arguments(args, rng)) if name is not None else []
+    if kind == "codex":
+        events = _codex(key, thinking, text, name, arguments)
+    elif kind == "claude":
+        events = _claude(key, thinking, text, name, arguments)
+    else:
+        raise ValueError(f"Unknown stream kind: {kind}")
+    for sequence, event in enumerate(events):
+        if kind == "codex":
+            event["sequence_number"] = sequence
+        yield f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode()
+
+
+def _codex(key, thinking, text, name, arguments):
+    response = dict(
+        id=f"resp_{key}",
+        object="response",
+        created_at=1700000000,
+        model="gpt-5.4",
+        status="in_progress",
+        output=[],
+        tools=[],
+        tool_choice="auto",
+        parallel_tool_calls=True,
+        usage=None,
+    )
+    yield dict(type="response.created", response=response)
+    yield dict(type="response.in_progress", response=response)
+
+    reasoning = dict(type="reasoning", id=f"rs_{key}", summary=[])
+    yield dict(type="response.output_item.added", output_index=0, item=reasoning)
+    summary = dict(type="summary_text", text="")
+    pos = dict(item_id=reasoning["id"], output_index=0, summary_index=0)
+    yield dict(type="response.reasoning_summary_part.added", part=summary, **pos)
+    for chunk in thinking:
+        yield dict(type="response.reasoning_summary_text.delta", delta=chunk, **pos)
+    summary["text"] = "".join(thinking)
+    yield dict(type="response.reasoning_summary_text.done", text=summary["text"], **pos)
+    yield dict(type="response.reasoning_summary_part.done", part=summary, **pos)
+    reasoning["summary"].append(summary)
+    yield dict(type="response.output_item.done", output_index=0, item=reasoning)
+
+    message = dict(
+        type="message",
+        id=f"msg_{key}",
+        role="assistant",
+        status="in_progress",
+        content=[],
+    )
+    yield dict(type="response.output_item.added", output_index=1, item=message)
+    part = dict(type="output_text", text="", annotations=[], logprobs=[])
+    pos = dict(item_id=message["id"], output_index=1, content_index=0)
+    yield dict(type="response.content_part.added", part=part, **pos)
+    for chunk in text:
+        yield dict(type="response.output_text.delta", delta=chunk, logprobs=[], **pos)
+    part["text"] = "".join(text)
+    yield dict(type="response.output_text.done", text=part["text"], logprobs=[], **pos)
+    yield dict(type="response.content_part.done", part=part, **pos)
+    message.update(status="completed", content=[part])
+    yield dict(type="response.output_item.done", output_index=1, item=message)
+    output = [reasoning, message]
+
+    if name is not None:
+        call = dict(
+            type="function_call",
+            id=f"fc_{key}",
+            call_id=f"call_{key}",
+            name=name,
+            arguments="",
+            status="in_progress",
+        )
+        yield dict(type="response.output_item.added", output_index=2, item=call)
+        pos = dict(item_id=call["id"], output_index=2)
+        for chunk in arguments:
+            yield dict(
+                type="response.function_call_arguments.delta", delta=chunk, **pos
+            )
+        call.update(status="completed", arguments="".join(arguments))
+        yield dict(
+            type="response.function_call_arguments.done",
+            arguments=call["arguments"],
+            name=name,
+            **pos,
+        )
+        yield dict(type="response.output_item.done", output_index=2, item=call)
+        output.append(call)
+
+    usage = dict(
+        input_tokens=2048,
+        input_tokens_details=dict(cached_tokens=1024),
+        output_tokens=350,
+        output_tokens_details=dict(reasoning_tokens=100),
+        total_tokens=2398,
+    )
+    response.update(status="completed", output=output, usage=usage)
+    yield dict(type="response.completed", response=response)
+
+
+def _claude(key, thinking, text, name, arguments):
+    message = dict(
+        type="message",
+        id=f"msg_{key}",
+        role="assistant",
+        model="claude-sonnet-4-6",
+        content=[],
+        stop_reason=None,
+        stop_sequence=None,
+        usage=dict(input_tokens=2048, output_tokens=1),
+    )
+    yield dict(type="message_start", message=message)
+    for index, (field, chunks) in enumerate((("thinking", thinking), ("text", text))):
+        block = {"type": field, field: ""}
+        if field == "thinking":
+            block["signature"] = ""
+        yield dict(type="content_block_start", index=index, content_block=block)
+        for chunk in chunks:
+            delta = {"type": f"{field}_delta", field: chunk}
+            yield dict(type="content_block_delta", index=index, delta=delta)
+        if field == "thinking":
+            signature = dict(type="signature_delta", signature=f"fixture_{key}")
+            yield dict(type="content_block_delta", index=index, delta=signature)
+        yield dict(type="content_block_stop", index=index)
+
+    if name is not None:
+        tool = dict(type="tool_use", id=f"toolu_{key}", name=name, input={})
+        yield dict(type="content_block_start", index=2, content_block=tool)
+        for chunk in arguments:
+            delta = dict(type="input_json_delta", partial_json=chunk)
+            yield dict(type="content_block_delta", index=2, delta=delta)
+        yield dict(type="content_block_stop", index=2)
+
+    reason = "tool_use" if name is not None else "end_turn"
+    yield dict(
+        type="message_delta",
+        delta=dict(stop_reason=reason, stop_sequence=None),
+        usage=dict(output_tokens=350),
+    )
+    yield dict(type="message_stop")

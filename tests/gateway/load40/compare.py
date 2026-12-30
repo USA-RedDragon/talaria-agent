@@ -1,0 +1,42 @@
+import json
+from pathlib import Path
+import statistics
+import sys
+
+
+def compare(runs):
+    if len(runs) != 3:
+        raise ValueError("expected three full reports")
+    for key in ("revision", "plugin", "python", "cpu", "affinity", "tools", "models"):
+        if not all(run[key] == runs[0][key] for run in runs):
+            raise ValueError(f"unmatched {key}")
+    for run in runs:
+        if not (
+            run["warmup"] == 120
+            and abs(run["seconds"] - 600) < 1
+            and len(run["minutes"]) == 10
+            and run["model_count"] == run["tool_count"] == 800
+            and run["verified_tool_rows_including_warmup"] == 960
+            and all(
+                m["lanes"] == 40 and m["models"] == m["tools"] == 80 and m["writes"] > 0
+                for m in run["minutes"]
+            )
+        ):
+            raise ValueError("invalid work or duration")
+    means = [r["mcpu"] for r in runs]
+    mean = statistics.mean(means)
+    cv = statistics.stdev(means) / mean * 100
+    return dict(
+        revision=runs[0]["revision"],
+        mcpu=means,
+        mean=mean,
+        cv_percent=cv,
+        range_percent=(max(means) - min(means)) / mean * 100,
+        passes=cv < 5 and all(r["passes"] for r in runs),
+    )
+
+
+if __name__ == "__main__":
+    result = compare([json.loads(Path(p).read_text()) for p in sys.argv[1:]])
+    print(json.dumps(result))
+    sys.exit(0 if result["passes"] else 1)

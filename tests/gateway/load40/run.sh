@@ -1,0 +1,18 @@
+#!/bin/bash
+set -euo pipefail
+unset HERMES_HOME
+ulimit -n 8192
+here=$(realpath "$(dirname "$0")")
+src=$(realpath "${1:?gateway source checkout}")
+plugin=$(realpath "${2:?talaria/plugin/device checkout}")
+venv=$(realpath "${3:?existing gateway venv}")
+exec taskset -c 9-16 bwrap --die-with-parent --unshare-all --clearenv \
+  --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
+  --ro-bind /etc /etc --ro-bind "$here/hosts" /etc/hosts --proc /proc --dev /dev --tmpfs /run --size 1073741824 --tmpfs /tmp \
+  --size 2147483648 --tmpfs /work --dir /work/user --dir /work/state --dir /work/files \
+  --ro-bind "$src" /app --ro-bind "$here" /fixture --ro-bind "$plugin" /plugin --ro-bind "$venv" /venv \
+  --setenv HOME /work/user --setenv PATH /venv/bin:/usr/bin --setenv USER fixture --setenv LOGNAME fixture \
+  --setenv LANG C.UTF-8 --setenv SHELL /bin/bash --setenv PYTHONPATH /app --setenv PYTHONHASHSEED 529 \
+  --setenv HERMES_DISABLE_LAZY_INSTALLS 1 --setenv PIP_NO_INDEX 1 --setenv UV_OFFLINE 1 \
+  --setenv PYTHONDONTWRITEBYTECODE 1 --setenv PYTHONUNBUFFERED 1 --chdir /work/files \
+  /venv/bin/python /fixture/load.py "$(git -C "$src" rev-parse HEAD)" "$(git -C "$plugin" rev-parse HEAD)" "${@:4}"

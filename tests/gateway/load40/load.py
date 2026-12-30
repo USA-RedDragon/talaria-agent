@@ -1,0 +1,528 @@
+import asyncio
+from collections import Counter
+from contextlib import AsyncExitStack
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import statistics
+import sqlite3
+import subprocess
+from streams import frames
+import socket
+import sys
+import time
+
+from aiohttp import web
+from device import configure, device
+from tests.gateway.fixtures.local_recovery_probe import daemon, websocket
+from tests.gateway.fixtures.subagent_live_peer import Viewer
+
+HOME = Path("/work/state")
+WORK = Path("/work/files")
+CLOCK = time.monotonic
+URL = "http://model.fixture.test:9111/anthropic"
+
+
+def log(*args):
+    print(*args, file=sys.stderr, flush=True)
+
+
+def setup():
+    assert socket.if_nameindex() == [(1, "lo")]
+    assert os.sched_getaffinity(0) == set(range(9, 17))
+    assert "HERMES_HOME" not in os.environ
+    for i in range(2, 40, 6):
+        (WORK / f"row-{i}--1").write_text(f"report {i} -1")
+    for i in range(3, 40, 6):
+        (WORK / f"row-{i}--2").write_text(f"report {i} -2")
+    route = HOME / "plugins/load40"
+    route.mkdir(parents=True)
+    shutil.copyfile("/fixture/routes.py", route / "__init__.py")
+    (route / "plugin.yaml").write_text('name: load40\nversion: "1.0"\n')
+    (HOME / "config.yaml").write_text(
+        json.dumps(
+            {
+                "plugins": {"enabled": ["load40"]},
+                "model": {
+                    "provider": "custom",
+                    "default": "claude-sonnet-4-5",
+                    "base_url": URL,
+                    "api_mode": "anthropic_messages",
+                    "context_length": 200000,
+                },
+                "approvals": {"mode": "off"},
+                "auxiliary": {"title_generation": {"enabled": False}},
+                "terminal": {"backend": "local", "cwd": str(WORK)},
+                "delegation": {
+                    "backend": "load40",
+                    "max_concurrent_children": 40,
+                    "max_iterations": 128,
+                },
+            }
+        )
+    )
+    configure(HOME)
+    return dict(
+        os.environ,
+        HERMES_HOME=str(HOME),
+        PYTHONPATH="/fixture/observe:/app",
+        LOAD40_OBSERVE="1",
+        OPENAI_API_KEY="local",
+        ANTHROPIC_API_KEY="local",
+        OPENAI_BASE_URL=URL,
+        TERMINAL_ENV="local",
+        TERMINAL_CWD=str(WORK),
+    )
+
+
+async def rpc(viewer, method, **params):
+    result = await viewer.rpc(method, **params)
+    if "code" in result:
+        raise RuntimeError((method, result))
+    return result
+
+
+async def exercise(proc, desc):
+    async with AsyncExitStack() as stack, asyncio.TaskGroup() as group:
+        ready = asyncio.Event()
+        peer = group.create_task(
+            device(ready, desc["api_origin"].replace("http:", "ws:"))
+        )
+        await asyncio.wait_for(ready.wait(), 15)
+        viewers = [
+            Viewer(
+                await stack.enter_async_context(
+                    websocket(HOME, desc, max_size=32 << 20)
+                )
+            )
+            for _ in range(2)
+        ]
+        sid = (
+            await rpc(
+                viewers[0],
+                "session.create",
+                request_id="load40",
+                source="gui",
+                toolsets=["terminal", "file", "todo", "code_execution", "delegation"],
+            )
+        )["session_id"]
+        for viewer in viewers:
+            resume = await rpc(viewer, "session.resume", session_id=sid)
+            assert resume["subscription_id"]
+        log("ready", proc.pid, sid)
+        await rpc(
+            viewers[0],
+            "prompt.submit",
+            session_id=sid,
+            input_id="fan",
+            text="Launch the test wave.",
+        )
+        result = await workload(group, proc, viewers, sid, resume)
+        peer.cancel()
+        return result
+
+
+async def main():
+    env = setup()
+    await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "/fixture/seed.py"],
+        env=dict(os.environ, HERMES_HOME=str(HOME)),
+        check=True,
+        timeout=45,
+    )
+    app = web.Application(client_max_size=32 << 20)
+    app.router.add_post("/{path:.*}", model)
+    server = web.AppRunner(app, handler_cancellation=True, shutdown_timeout=0.1)
+    await server.setup()
+    await web.TCPSite(server, "127.0.0.1", 9111).start()
+    try:
+        with daemon(Path("/app"), HOME, env, barrier=False) as (proc, desc):
+            return await exercise(proc, desc)
+    except BaseException:
+        for path in (
+            HOME / "restart.log",
+            HOME / "logs/agent.log",
+            HOME / "logs/gateway.log",
+        ):
+            if path.exists():
+                log(path, path.read_text(errors="replace")[-2200:])
+        raise
+    finally:
+        await server.cleanup()
+
+
+LANES = 40
+PILOT = "--smoke" in sys.argv
+PERIOD = 5 if PILOT else 30
+WARM = 15 if PILOT else 120
+DURATION = 30 if PILOT else 600
+turns = Counter()
+arrivals = []
+sent = []
+accepted = []
+barrier = asyncio.Event()
+start = None
+errors = []
+
+
+def call(lane, turn):
+    if lane == -1:
+        return (
+            (None, {})
+            if turn
+            else (
+                "delegate_task",
+                {
+                    "tasks": [
+                        {
+                            "goal": f"LOAD40_LANE_{i:02d} validate the workspace and publish results."
+                        }
+                        for i in range(LANES)
+                    ]
+                },
+            )
+        )
+    seq = (lane + turn) % 6
+    path = str(WORK / f"row-{lane}-{turn}")
+    return [
+        (
+            "terminal",
+            {
+                "command": f'printf "row {turn}\\n" >> {WORK}/stream-{lane}; printf "ok-{lane}-{turn}"'
+            },
+        ),
+        (
+            "write_file",
+            {
+                "path": path,
+                "content": f"report {lane} {turn}\n"
+                + "a sample report line with data\n" * 56,
+            },
+        ),
+        ("read_file", {"path": str(WORK / f"row-{lane}-{turn - 1}")}),
+        (
+            "execute_code",
+            {
+                "code": f'from hermes_tools import read_file\nprint("check-{lane}-{turn}",read_file("{WORK}/row-{lane}-{turn - 2}")["total_lines"])'
+            },
+        ),
+        (
+            "todo_list",
+            {
+                "todos": [
+                    {
+                        "id": "check",
+                        "content": f"Check report {turn}",
+                        "status": "in_progress",
+                    }
+                ]
+            },
+        ),
+        ("leftovers", {"action": "list"}),
+    ][seq]
+
+
+async def until(when):
+    await asyncio.sleep(max(0, when - CLOCK()))
+
+
+async def model(request):
+    global start
+    try:
+        if request.path.endswith("/api/show"):
+            return web.Response(status=404)
+        raw = await request.read()
+        if raw[:4] == bytes.fromhex("28b52ffd"):
+            from compression import zstd
+
+            raw = zstd.decompress(raw)
+        data = json.loads(raw)
+        kind = "codex" if request.path.endswith("/responses") else "claude"
+        if not ("input" in data or "messages" in data):
+            log(request.path, list(data))
+            raise ValueError("unexpected request")
+        messages = data.get("input", data.get("messages"))
+        goal = re.search(r"LOAD40_LANE_(\d+)", str(messages[0:1]))
+        lane = int(goal[1]) if goal else -1
+        turn = turns[lane]
+
+        assert data.get("stream") and (
+            request.path.endswith("/messages") or kind == "codex"
+        ), request.path
+        assert lane >= 0 or turn <= 2, (lane, turn)
+        turns[lane] += 1
+        if lane >= 0:
+            assert kind == ("claude" if lane % 2 else "codex"), (lane, kind)
+            arrivals.append((CLOCK(), lane, turn, len(raw)))
+            if turn:
+                last = messages[-4:]
+                expected = (
+                    f"toolu_claude_{lane}_{turn - 1}"
+                    if lane % 2
+                    else f"call_codex_{lane}_{turn - 1}"
+                )
+                assert expected in str(last), (lane, turn, str(last)[:200])
+                accepted.append((CLOCK(), lane, turn - 1, call(lane, turn - 1)[0]))
+            if len(turns) == LANES + 1 and not barrier.is_set():
+                start = CLOCK() + (5 if PILOT else 12)
+                log("40 at barrier", start)
+                barrier.set()
+        name, args = call(lane, turn)
+        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await response.prepare(request)
+        packets = list(frames(kind, lane, turn, name, args))
+        if lane >= 0:
+            await barrier.wait()
+            due = start + turn * PERIOD + 1 + lane * (PERIOD - 2) / 39
+            for i, payload in enumerate(packets):
+                await until(due - (len(packets) - 1 - i) * (0.009 if PILOT else 0.045))
+                await response.write(payload)
+            sent.append((CLOCK(), lane, turn, kind, due))
+        else:
+            for payload in packets:
+                await response.write(payload)
+        await response.write_eof()
+        return response
+    except Exception as exc:
+        log("provider error", repr(exc))
+        errors.append(repr(exc))
+        raise
+
+
+async def monitor(viewer, sid, epoch, index):
+    rates = {
+        "session.info": 170,
+        "session.transcript": 163,
+        "session.list": 51,
+        "subagent.list": 10,
+        "session.resume": 6,
+        "session.events.since": 63,
+    }
+    schedule = sorted(
+        ((n + 0.25 + 0.5 * index) * 314 / count, key, n)
+        for key, count in rates.items()
+        for n in range(1 + (WARM + DURATION) * count // 314)
+    )
+    events = Counter()
+    counts = Counter()
+    cursor = None
+    seq = 0
+    for offset, method, n in schedule:
+        if offset >= WARM + DURATION - 0.25:
+            break
+        await until(start + offset)
+        for e in viewer.events:
+            events[e["type"]] += 1
+            seq = max(seq, e.get("seq", 0))
+        viewer.events.clear()
+        params = {"session_id": sid}
+        if method == "session.list":
+            deep = n % 51 in (12, 25, 38)
+            params = dict(
+                scope="stored" if deep or n % 2 else "live",
+                picker=True,
+                limit=20000 if deep else 200,
+            )
+        elif method == "session.events.since":
+            params.update(last_sequence=seq, replay_epoch=epoch)
+        elif method == "session.transcript":
+            params.update(order="oldest", limit=500)
+            if cursor is not None:
+                params.update(cursor=cursor)
+        result = await rpc(viewer, method, **params)
+        if method == "session.transcript":
+            cursor = result["next_cursor"]
+        if method == "session.list":
+            assert result["scope"] == params["scope"]
+        if method == "session.events.since":
+            seq = result["last_sequence"]
+        if method == "session.resume":
+            assert result["subscription_id"]
+        if method == "subagent.list":
+            assert len(result["subagents"]) == LANES
+        if method == "session.info":
+            assert "model" in result
+        if offset >= WARM:
+            counts[method] += 1
+    assert events["subagent.tool"] and not viewer.task.done(), events
+    return dict(rpcs=counts, events=events)
+
+
+def sample(pid):
+    proc = Path(f"/proc/{pid}")
+    ticks = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+    cpu = (int(ticks[11]) + int(ticks[12])) / os.sysconf("SC_CLK_TCK")
+    rss = (
+        int((proc / "statm").read_text().split()[1]) * os.sysconf("SC_PAGESIZE") / 2**20
+    )
+    return CLOCK(), cpu, rss
+
+
+def phases():
+    path = HOME / "logs/phase-cpu.json"
+    if not path.exists():
+        return None
+    report = json.loads(path.read_text())
+    return dict(
+        generated=report["generated_at"],
+        seconds=report["window_s"],
+        top15=sorted(report["window"].items(), key=lambda row: -row[1]["cpu_ns"])[:15],
+    )
+
+
+def mcpu(a, b):
+    return round(1000 * (b[1] - a[1]) / (b[0] - a[0]), 3)
+
+
+def verify(sid):
+    db = sqlite3.connect(f"file:{HOME}/state.db?mode=ro", uri=True)
+    rows = db.execute(
+        "SELECT m.session_id,m.tool_call_id,m.tool_name,m.content FROM messages m JOIN sessions s ON s.id=m.session_id WHERE m.role='tool' AND s.parent_session_id=? AND s.source='subagent'",
+        (sid,),
+    ).fetchall()
+    seen = set()
+    lanes = {}
+    for child, uid, name, content in rows:
+        lane, turn = map(int, uid.split("_")[-2:])
+        assert lanes.setdefault(lane, child) == child
+        expected, params = call(lane, turn)
+        assert expected == name and (lane, turn) not in seen
+        seen.add((lane, turn))
+        val = json.loads(content)
+        if name == "terminal":
+            assert val["output"] == f"ok-{lane}-{turn}" and val["exit_code"] == 0
+            assert f"row {turn}" in (WORK / f"stream-{lane}").read_text().splitlines()
+        if name == "write_file":
+            assert (
+                Path(params["path"]).read_text() == params["content"]
+                and val["bytes_written"]
+            )
+        if name == "read_file":
+            assert f"report {lane} {turn - 1}" in val["content"]
+        if name == "execute_code":
+            assert (
+                val["status"] == "success"
+                and val["tool_calls_made"] == 1
+                and f"check-{lane}-{turn}" in val["output"]
+            ), val
+        if name == "todo_list":
+            assert val["todos"] == params["todos"], val
+        if name == "leftovers":
+            assert val["ok"] and val["chat"] == sid, val
+    assert len(set(lanes.values())) == LANES
+    assert seen == {
+        (l, t) for l in range(LANES) for t in range((WARM + DURATION) // PERIOD)
+    }, len(seen)
+    return len(rows)
+
+
+def report(pid, sid, samples):
+    lo, hi = start + WARM, start + WARM + DURATION
+    models = [r for r in sent if lo <= r[0] < hi]
+    tools = [r for r in accepted if lo <= r[0] < hi]
+    expected = {
+        (lane, t)
+        for lane in range(LANES)
+        for t in range(WARM // PERIOD, (WARM + DURATION) // PERIOD)
+    }
+    for rows in (models, tools):
+        assert {(r[1], r[2]) for r in rows} == expected and len(rows) == len(
+            expected
+        ), len(rows)
+    assert not errors and turns[-1] == 2, (errors, turns)
+    records = [s.split() for s in Path("/work/trace").read_text().splitlines()]
+    assert any(k == "loop" and int(float(b)) == pid for k, a, b in records)
+    pauses = [
+        float(b) - float(a) for k, a, b in records if k == "gc" and lo <= float(a) < hi
+    ]
+    stalls = [
+        float(b) - float(a)
+        for k, a, b in records
+        if k == "stall" and lo <= float(a) < hi
+    ]
+    x, cpu, rss = zip(*samples)
+    ms = (cpu[-1] - cpu[0]) * 1000
+    slope = statistics.linear_regression(x, rss).slope
+    minutes = []
+    for i in range(0, DURATION, 60):
+        stop = min(i + 60, DURATION)
+        batch = [r for r in tools if lo + i <= r[0] < lo + stop]
+        minutes.append(
+            dict(
+                mcpu=mcpu(samples[i], samples[stop]),
+                lanes=len({r[1] for r in batch}),
+                models=sum(lo + i <= r[0] < lo + stop for r in models),
+                tools=len(batch),
+                writes=sum(r[3] in ("terminal", "write_file") for r in batch),
+            )
+        )
+    mean = mcpu(samples[0], samples[-1])
+    return dict(
+        revision=sys.argv[1],
+        plugin=sys.argv[2],
+        python=sys.version,
+        cpu=next(
+            line.split(":")[1].strip()
+            for line in Path("/proc/cpuinfo").read_text().splitlines()
+            if line.startswith("model name")
+        ),
+        affinity=sorted(os.sched_getaffinity(0)),
+        pid=pid,
+        warmup=WARM,
+        seconds=x[-1] - x[0],
+        mcpu=mean,
+        minutes=minutes,
+        models=Counter(r[3] for r in models),
+        tools=Counter(r[3] for r in tools),
+        model_count=len(models),
+        tool_count=len(tools),
+        max_late_s=max(r[0] - r[-1] for r in models),
+        cpu_ms_per_model=ms / len(models),
+        cpu_ms_per_tool=ms / len(tools),
+        cpu_ms_per_completion=ms / (len(models) + len(tools)),
+        rss_mib=[rss[0], rss[-1]],
+        rss_mib_min=slope * 60,
+        rss_mib_1k_tools=slope * DURATION * 1000 / len(tools),
+        rss_mib_1k_models=slope * DURATION * 1000 / len(models),
+        gen2=len(pauses),
+        gen2_ms=sum(pauses) * 1000,
+        stalls_gt_1s=stalls,
+        phase=phases(),
+        verified_tool_rows_including_warmup=verify(sid),
+        passes=not PILOT and mean <= 200 and all(r["mcpu"] <= 200 for r in minutes),
+    )
+
+
+async def workload(group, proc, viewers, sid, resume):
+    await asyncio.wait_for(barrier.wait(), 75)
+    watchers = [
+        group.create_task(monitor(v, sid, resume["replay_epoch"], i))
+        for i, v in enumerate(viewers)
+    ]
+    samples = []
+    for i in range(WARM + DURATION + 1):
+        await until(start + i)
+        assert not errors and proc.poll() is None, errors[:2]
+        if i >= WARM:
+            samples.append(sample(proc.pid))
+        if i % 60 == 0:
+            log(
+                "elapsed",
+                i,
+                "sent",
+                len(sent),
+                "confirmed",
+                len(accepted),
+                "rss",
+                sample(proc.pid)[2],
+            )
+    result = report(proc.pid, sid, samples)
+    result["viewers"] = await asyncio.gather(*watchers)
+    return result
+
+
+if __name__ == "__main__":
+    print(json.dumps(asyncio.run(main())))
