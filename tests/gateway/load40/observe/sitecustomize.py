@@ -31,6 +31,10 @@ if os.environ.pop("LOAD40_OBSERVE", None):
             loop, "load40", False
         ):
             loop.load40 = True
+            if os.environ.get("LOAD40_SHORT_PHASES"):
+                from gateway.phase_cpu_report import report_periodically
+
+                report_periodically.__kwdefaults__["interval_s"] = 15
             trace.write(f"loop {clock()} {os.getpid()}\n")
             beat(loop, clock())
         return run(loop)

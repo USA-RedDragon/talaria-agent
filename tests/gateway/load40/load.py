@@ -31,7 +31,11 @@ def log(*args):
 
 def setup():
     assert socket.if_nameindex() == [(1, "lo")]
-    assert os.sched_getaffinity(0) == set(range(9, 17))
+    first, last = map(int, os.environ["LOAD40_CPUS"].split("-"))
+    assert os.sched_getaffinity(0) == set(range(first, last + 1))
+    if CHECKPOINT:
+        for i in range(2):
+            (WORK / f"dir-{i}").mkdir()
     assert "HERMES_HOME" not in os.environ
     for i in range(2, 40, 6):
         (WORK / f"row-{i}--1").write_text(f"report {i} -1")
@@ -69,6 +73,7 @@ def setup():
         HERMES_HOME=str(HOME),
         PYTHONPATH="/fixture/observe:/app",
         LOAD40_OBSERVE="1",
+        LOAD40_SHORT_PHASES="1" if PILOT and CHECKPOINT else "",
         OPENAI_API_KEY="local",
         ANTHROPIC_API_KEY="local",
         OPENAI_BASE_URL=URL,
@@ -163,6 +168,7 @@ async def main():
 
 
 LANES = 40
+CHECKPOINT = "--checkpoint" in sys.argv
 BIG = "--big-parent" in sys.argv
 FINISHED = "--finished" in sys.argv
 assert not FINISHED or BIG
@@ -190,20 +196,30 @@ def call(lane, turn):
                 {
                     "tasks": [
                         {
-                            "goal": f"LOAD40_LANE_{i:02d} validate the workspace and publish results."
+                            "goal": f"LOAD40_LANE_{i:02d} validate the workspace and publish results.",
+                            **(
+                                {
+                                    "context": "Validate report rows before publishing. "
+                                    * 48
+                                }
+                                if CHECKPOINT
+                                else {}
+                            ),
                         }
                         for i in range(LANES)
                     ]
                 },
             )
         )
-    seq = (lane + turn) % 6
+    seq = 0 if CHECKPOINT else (lane + turn) % 6
+    prefix = f"cd {WORK}/dir-{turn % 2} && " if CHECKPOINT else ""
     path = str(WORK / f"row-{lane}-{turn}")
     return [
         (
             "terminal",
             {
-                "command": f'printf "row {turn}\\n" >> {WORK}/stream-{lane}; printf "ok-{lane}-{turn}"'
+                "command": prefix
+                + f'printf "row {turn}\\n" >> {WORK}/stream-{lane}; printf "ok-{lane}-{turn}"'
             },
         ),
         (
@@ -283,6 +299,8 @@ async def model(request):
                 assert expected in str(last), (lane, turn, str(last)[:200])
                 accepted.append((CLOCK(), lane, turn - 1, call(lane, turn - 1)[0]))
             if len(turns) == LANES + 1 and not barrier.is_set():
+                if CHECKPOINT:
+                    seed_checkpoints()
                 start = CLOCK() + (5 if PILOT else 12)
                 log("40 at barrier", start)
                 barrier.set()
@@ -434,6 +452,49 @@ def mcpu(a, b):
     return round(1000 * (b[1] - a[1]) / (b[0] - a[0]), 3)
 
 
+def seed_checkpoints():
+    with sqlite3.connect(HOME / "state.db") as db:
+        children = db.execute(
+            "SELECT json_extract(record_json, '$.session_id'), length(cast(record_json as blob)) FROM resumable_subagents WHERE state='running'"
+        ).fetchall()
+        assert len(children) == LANES
+        log("run bytes", sorted({size for _, size in children}))
+        db.executemany(
+            "INSERT INTO sessions(id,source,parent_session_id,model_config,started_at,ended_at) VALUES (?, 'subagent', 'chat-0', ?, 1, 2)",
+            (
+                (
+                    f"cold-{i}",
+                    json.dumps(
+                        dict(
+                            _subagent_id=f"cold-agent-{i}",
+                            _delegate_from="chat-0",
+                            _delegate_goal="Verify sample. " * 32,
+                        )
+                    ),
+                )
+                for i in range(5000)
+            ),
+        )
+        db.executemany(
+            "INSERT INTO messages(session_id,role,content,timestamp,active,message_uid) VALUES (?,?,?,?,0,?)",
+            (
+                (
+                    child,
+                    "assistant" if i % 2 else "user",
+                    f"Sample {i}: " + "report data " * 32,
+                    i,
+                    f"archive-{child}-{i}",
+                )
+                for child, _ in children
+                for i in range(512)
+            ),
+        )
+        log(
+            "archived child messages",
+            db.execute("SELECT count(*) FROM messages WHERE active=0").fetchone()[0],
+        )
+
+
 def verify(sid):
     db = sqlite3.connect(f"file:{HOME}/state.db?mode=ro", uri=True)
     if FINISHED:
@@ -504,9 +565,25 @@ def verify(sid):
             assert val["todos"] == params["todos"], val
         if name == "leftovers":
             assert val["ok"] and val["chat"] == sid, val
+    if CHECKPOINT:
+        latest = ((WARM + DURATION) // PERIOD - 1) % 2
+        cwd = str(WORK / f"dir-{latest}")
+        assert (
+            db.execute(
+                "SELECT count(*) FROM resumable_subagents WHERE state='running' AND json_extract(record_json, '$.cwd')=?",
+                (cwd,),
+            ).fetchone()[0]
+            == LANES
+        )
+        assert (
+            db.execute(
+                "SELECT count(*) FROM messages WHERE active=0 AND message_uid LIKE 'archive-%'"
+            ).fetchone()[0]
+            == LANES * 512
+        )
     assert len(set(lanes.values())) == LANES
     assert seen == {
-        (l, t) for l in range(LANES) for t in range((WARM + DURATION) // PERIOD)
+        (lane, t) for lane in range(LANES) for t in range((WARM + DURATION) // PERIOD)
     }, len(seen)
     return len(rows)
 
@@ -615,9 +692,10 @@ async def workload(group, proc, viewers, sid, resume):
     if BIG:
         result["finished_children"] = 5000 if FINISHED else 0
         result["history"] = json.loads(Path("/work/history.json").read_text())
+    result["checkpoint"] = CHECKPOINT
     result["shapes"] = shapes
     result["tool_closes"] = [
-        [t + time.time() - CLOCK(), name] for t, l, i, name in accepted
+        [t + time.time() - CLOCK(), name] for t, _, _, name in accepted
     ]
     result["viewers"] = await asyncio.gather(*watchers)
     return result

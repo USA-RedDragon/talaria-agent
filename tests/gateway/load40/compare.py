@@ -15,6 +15,10 @@ def compare(runs):
         for run in runs
     ):
         raise ValueError("unmatched finished children")
+    if any(
+        run.get("checkpoint", False) != runs[0].get("checkpoint", False) for run in runs
+    ):
+        raise ValueError("unmatched checkpoint arm")
     if any(run.get("history") != runs[0].get("history") for run in runs):
         raise ValueError("unmatched history")
     for run in runs:
