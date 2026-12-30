@@ -6,10 +6,16 @@ here=$(realpath "$(dirname "$0")")
 src=$(realpath "${1:?gateway source checkout}")
 plugin=$(realpath "${2:?talaria/plugin/device checkout}")
 venv=$(realpath "${3:?existing gateway venv}")
+work=2147483648
+tmp=1073741824
+if [[ " $* " == *" --big-parent "* ]]; then
+  work=3355443200
+  tmp=134217728
+fi
 exec taskset -c 9-16 bwrap --die-with-parent --unshare-all --clearenv \
   --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
-  --ro-bind /etc /etc --ro-bind "$here/hosts" /etc/hosts --proc /proc --dev /dev --tmpfs /run --size 1073741824 --tmpfs /tmp \
-  --size 2147483648 --tmpfs /work --dir /work/user --dir /work/state --dir /work/files \
+  --ro-bind /etc /etc --ro-bind "$here/hosts" /etc/hosts --proc /proc --dev /dev --tmpfs /run --size "$tmp" --tmpfs /tmp \
+  --size "$work" --tmpfs /work --dir /work/user --dir /work/state --dir /work/files \
   --ro-bind "$src" /app --ro-bind "$here" /fixture --ro-bind "$plugin" /plugin --ro-bind "$venv" /venv \
   --setenv HOME /work/user --setenv PATH /venv/bin:/usr/bin --setenv USER fixture --setenv LOGNAME fixture \
   --setenv LANG C.UTF-8 --setenv SHELL /bin/bash --setenv PYTHONPATH /app --setenv PYTHONHASHSEED 529 \

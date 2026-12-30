@@ -10,6 +10,8 @@ def compare(runs):
     for key in ("revision", "plugin", "python", "cpu", "affinity", "tools", "models"):
         if not all(run[key] == runs[0][key] for run in runs):
             raise ValueError(f"unmatched {key}")
+    if any(run.get("history") != runs[0].get("history") for run in runs):
+        raise ValueError("unmatched history")
     for run in runs:
         if not (
             run["warmup"] == 120

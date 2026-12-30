@@ -108,6 +108,14 @@ async def exercise(proc, desc):
                 toolsets=["terminal", "file", "todo", "code_execution", "delegation"],
             )
         )["session_id"]
+        if BIG:
+            await asyncio.to_thread(
+                subprocess.run,
+                [sys.executable, "/fixture/big_parent.py", sid],
+                env=dict(os.environ, HERMES_HOME=str(HOME)),
+                check=True,
+                timeout=420,
+            )
         for viewer in viewers:
             resume = await rpc(viewer, "session.resume", session_id=sid)
             assert resume["subscription_id"]
@@ -155,6 +163,7 @@ async def main():
 
 
 LANES = 40
+BIG = "--big-parent" in sys.argv
 PILOT = "--smoke" in sys.argv
 PERIOD = 5 if PILOT else 30
 WARM = 15 if PILOT else 120
@@ -253,6 +262,9 @@ async def model(request):
             request.path.endswith("/messages") or kind == "codex"
         ), request.path
         assert lane >= 0 or turn <= 2, (lane, turn)
+        if BIG and lane == -1 and not turn:
+            log("parent messages", len(messages), len(raw))
+            assert b"Checked sample 55062" in raw
         turns[lane] += 1
         if lane >= 0:
             assert kind == ("claude" if lane % 2 else "codex"), (lane, kind)
@@ -308,6 +320,7 @@ async def monitor(viewer, sid, epoch, index):
     )
     events = Counter()
     counts = Counter()
+    pages = Counter()
     cursor = None
     seq = 0
     for offset, method, n in schedule:
@@ -335,6 +348,10 @@ async def monitor(viewer, sid, epoch, index):
         result = await rpc(viewer, method, **params)
         if method == "session.transcript":
             cursor = result["next_cursor"]
+            if offset >= WARM:
+                pages.update(
+                    {k: len(v) for k, v in result.items() if isinstance(v, list)}
+                )
         if method == "session.list":
             assert result["scope"] == params["scope"]
         if method == "session.events.since":
@@ -348,7 +365,7 @@ async def monitor(viewer, sid, epoch, index):
         if offset >= WARM:
             counts[method] += 1
     assert events["subagent.tool"] and not viewer.task.done(), events
-    return dict(rpcs=counts, events=events)
+    return dict(rpcs=counts, events=events, transcript_rows=pages)
 
 
 def sample(pid):
@@ -520,6 +537,8 @@ async def workload(group, proc, viewers, sid, resume):
                 sample(proc.pid)[2],
             )
     result = report(proc.pid, sid, samples)
+    if BIG:
+        result["history"] = json.loads(Path("/work/history.json").read_text())
     result["viewers"] = await asyncio.gather(*watchers)
     return result
 
