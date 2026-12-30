@@ -43,6 +43,22 @@ def frames(kind, lane, turn, name, args):
         yield f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode()
 
 
+def codex_writes(packets):
+    """Flush created, completed reasoning and final answer at original deadlines.
+
+    Keep every SSE byte. Adjacent deltas of one kind can now be batched by
+    the real decoder, without removing the structural events it must visit.
+    """
+    boundary = next(
+        i
+        for i, packet in enumerate(packets)
+        if packet.startswith(b"event: response.output_item.done\n")
+    )
+    yield 0, packets[0]
+    yield boundary, b"".join(packets[1 : boundary + 1])
+    yield len(packets) - 1, b"".join(packets[boundary + 1 :])
+
+
 def _codex(key, thinking, text, name, arguments):
     response = dict(
         id=f"resp_{key}",

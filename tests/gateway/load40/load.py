@@ -10,7 +10,7 @@ import statistics
 import sqlite3
 import ssl
 import subprocess
-from streams import frames
+from streams import codex_writes, frames
 import socket
 import sys
 import time
@@ -263,6 +263,8 @@ async def main():
 LANES = 40
 LIVE = "--live-providers" in sys.argv
 assert not LIVE or "--plugins" in sys.argv
+COALESCE = "--coalesce" in sys.argv
+assert not COALESCE or LIVE
 CHECKPOINT = "--checkpoint" in sys.argv
 BIG = "--big-parent" in sys.argv
 FINISHED = "--finished" in sys.argv
@@ -436,7 +438,14 @@ async def model(request):
         if lane >= 0:
             await barrier.wait()
             due = start + turn * PERIOD + 1 + lane * (PERIOD - 2) / 39
-            for i, payload in enumerate(packets):
+            writes = (
+                codex_writes(packets)
+                if COALESCE and kind == "codex"
+                else enumerate(packets)
+            )
+            write_count = 0
+            for i, payload in writes:
+                write_count += 1
                 await until(due - (len(packets) - 1 - i) * (0.009 if PILOT else 0.045))
                 await response.write(payload)
             sent.append((CLOCK(), lane, turn, kind, due))
@@ -459,7 +468,7 @@ async def model(request):
                     len(raw),
                     wire,
                     len(messages),
-                    len(packets),
+                    write_count,
                     result_bytes,
                     call(lane, turn)[0],
                 ]
@@ -909,6 +918,7 @@ async def workload(group, proc, viewers, sid, resume):
     if PICKER:
         result["picker"] = "recent-ids" if RECENT else "deep"
     result["checkpoint"] = CHECKPOINT
+    result["coalesce"] = COALESCE
     result["live_providers"] = LIVE
     if LIVE:
         rounds = DURATION // PERIOD

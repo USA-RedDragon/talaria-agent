@@ -15,7 +15,7 @@ def compare(runs):
         for run in runs
     ):
         raise ValueError("unmatched finished children")
-    for key in ("checkpoint", "plugins", "live_providers"):
+    for key in ("checkpoint", "plugins", "live_providers", "coalesce"):
         if any(run.get(key) != runs[0].get(key) for run in runs):
             raise ValueError(f"unmatched {key}")
     if any(run.get("history") != runs[0].get("history") for run in runs):
