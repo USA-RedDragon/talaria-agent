@@ -1351,6 +1351,7 @@ tests/tui_gateway/test_voice_stopped_consumers.py
 tests/tui_gateway/test_ws_chat_lanes.py
 tests/tui_gateway/test_ws_concurrent_reads.py
 tests/tui_gateway/test_ws_large_frame.py
+tests/tui_gateway/test_ws_read_flow.py
 tests/tui_gateway/test_ws_send_timeout.py
 tests/utils/test_atomic_write_text_metadata.py
 tests/website/test_extract_plugins.py

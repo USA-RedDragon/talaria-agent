@@ -32,6 +32,26 @@ class OffLoopDeflateProtocol(WebSocketsSansIOProtocol):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._order = asyncio.Lock()
+        self._receiving = False
+
+    async def receive(self):
+        self._receiving = True
+        try:
+            return await super().receive()
+        finally:
+            self._receiving = False
+
+    def handle_text(self, event):
+        if (self._receiving and event.fin and len(event.data) <= 4096 and not self.close_sent
+                and not self.read_paused and self.queue.empty()):
+            try:
+                text = event.data.decode()
+            except UnicodeDecodeError:
+                pass
+            else:
+                self.queue.put_nowait({'type': 'websocket.receive', 'text': text})
+                return
+        super().handle_text(event)
 
     @phase_function('gateway.ws.receive')
     def data_received(self, data):
