@@ -111,7 +111,7 @@ async def exercise(proc, desc):
         if BIG:
             await asyncio.to_thread(
                 subprocess.run,
-                [sys.executable, "/fixture/big_parent.py", sid],
+                [sys.executable, "/fixture/big_parent.py", sid, *sys.argv[3:]],
                 env=dict(os.environ, HERMES_HOME=str(HOME)),
                 check=True,
                 timeout=420,
@@ -164,6 +164,8 @@ async def main():
 
 LANES = 40
 BIG = "--big-parent" in sys.argv
+FINISHED = "--finished" in sys.argv
+assert not FINISHED or BIG
 PILOT = "--smoke" in sys.argv
 PERIOD = 5 if PILOT else 30
 WARM = 15 if PILOT else 120
@@ -360,6 +362,11 @@ async def monitor(viewer, sid, epoch, index):
             assert result["subscription_id"]
         if method == "subagent.list":
             assert len(result["subagents"]) == LANES
+            if FINISHED:
+                assert result["finished_total"] == 5000 and result["finished"], (
+                    result["finished_total"],
+                    len(result["finished"]),
+                )
         if method == "session.info":
             assert "model" in result
         if offset >= WARM:
@@ -385,6 +392,12 @@ def phases():
     report = json.loads(path.read_text())
     return dict(
         generated=report["generated_at"],
+        transcript=report.get("transcript", {}).get("window"),
+        rpc={
+            key: value
+            for key, value in report["window"].items()
+            if key.startswith("gateway.rpc.")
+        },
         seconds=report["window_s"],
         top15=sorted(report["window"].items(), key=lambda row: -row[1]["cpu_ns"])[:15],
     )
@@ -396,6 +409,41 @@ def mcpu(a, b):
 
 def verify(sid):
     db = sqlite3.connect(f"file:{HOME}/state.db?mode=ro", uri=True)
+    if FINISHED:
+        assert (
+            db.execute(
+                "SELECT count(*) FROM sessions WHERE parent_session_id=? AND source='subagent' AND ended_at IS NOT NULL",
+                (sid,),
+            ).fetchone()[0]
+            == 5000
+        )
+        assert (
+            db.execute(
+                "SELECT count(*) FROM messages WHERE session_id GLOB 'historical-*'"
+            ).fetchone()[0]
+            == 620000
+        )
+        log(
+            "stored counts",
+            {
+                name: db.execute("SELECT count(*) FROM " + name).fetchone()[0]
+                for name in (
+                    "sessions",
+                    "async_delegations",
+                    "state_meta",
+                    "gateway_routing",
+                    "session_admissions",
+                    "delegation_result_inbox",
+                    "resumable_subagents",
+                )
+            },
+        )
+        assert (
+            db.execute(
+                "SELECT count(*) FROM resumable_subagents WHERE state='completed'"
+            ).fetchone()[0]
+            == 4312
+        )
     rows = db.execute(
         "SELECT m.session_id,m.tool_call_id,m.tool_name,m.content FROM messages m JOIN sessions s ON s.id=m.session_id WHERE m.role='tool' AND s.parent_session_id=? AND s.source='subagent'",
         (sid,),
@@ -538,6 +586,7 @@ async def workload(group, proc, viewers, sid, resume):
             )
     result = report(proc.pid, sid, samples)
     if BIG:
+        result["finished_children"] = 5000 if FINISHED else 0
         result["history"] = json.loads(Path("/work/history.json").read_text())
     result["viewers"] = await asyncio.gather(*watchers)
     return result
