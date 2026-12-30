@@ -1,4 +1,6 @@
 import asyncio
+import aiohttp
+import device as wire
 import tool_mix
 from collections import Counter
 from contextlib import AsyncExitStack
@@ -31,6 +33,7 @@ def log(*args):
     print(*args, file=sys.stderr, flush=True)
 
 
+INBOUND = "--inbound" in sys.argv
 MIX = "--tool-mix" in sys.argv
 
 
@@ -89,7 +92,10 @@ def setup():
                 },
                 "approvals": {"mode": "off"},
                 "auxiliary": {"title_generation": {"enabled": False}},
-                "terminal": {"backend": "local", "cwd": str(WORK)},
+                "terminal": {
+                    "backend": "device" if INBOUND else "local",
+                    "cwd": "/work/user" if INBOUND else str(WORK),
+                },
                 "delegation": {
                     "backend": "load40",
                     "max_concurrent_children": 40,
@@ -99,9 +105,10 @@ def setup():
             }
         )
     )
-    configure(HOME)
+    configure(HOME, INBOUND)
     return dict(
         os.environ,
+        **({"HERMES_DASHBOARD_SESSION_TOKEN": "load40-key"} if INBOUND else {}),
         HERMES_HOME=str(HOME),
         PYTHONPATH="/fixture/observe:/app",
         LOAD40_OBSERVE="1",
@@ -109,8 +116,8 @@ def setup():
         OPENAI_API_KEY="local",
         ANTHROPIC_API_KEY="local",
         OPENAI_BASE_URL=URL,
-        TERMINAL_ENV="local",
-        TERMINAL_CWD=str(WORK),
+        TERMINAL_ENV="device" if INBOUND else "local",
+        TERMINAL_CWD="/work/user" if INBOUND else str(WORK),
     )
 
 
@@ -123,11 +130,17 @@ async def rpc(viewer, method, **params):
 
 async def exercise(proc, desc):
     async with AsyncExitStack() as stack, asyncio.TaskGroup() as group:
-        ready = asyncio.Event()
-        peer = group.create_task(
-            device(ready, desc["api_origin"].replace("http:", "ws:"))
-        )
-        await asyncio.wait_for(ready.wait(), 15)
+        peers = []
+        for name in wire.NAMES[: 3 if INBOUND else 1]:
+            ready = asyncio.Event()
+            peers.append(
+                group.create_task(
+                    device(
+                        ready, desc["api_origin"].replace("http:", "ws:"), name, INBOUND
+                    )
+                )
+            )
+            await asyncio.wait_for(ready.wait(), 15)
         viewers = [
             Viewer(
                 await stack.enter_async_context(
@@ -154,6 +167,26 @@ async def exercise(proc, desc):
                 check=True,
                 timeout=420,
             )
+        if INBOUND and PICKER:
+            with sqlite3.connect(HOME / "state.db") as db:
+                ids = [
+                    r[0]
+                    for r in db.execute(
+                        "SELECT id FROM sessions WHERE title LIKE 'Stored chat %' ORDER BY id LIMIT 1024"
+                    )
+                ]
+            assert len(ids) == 1024
+            for j in range(0, len(ids), 4):
+                await asyncio.gather(
+                    *(
+                        rpc(viewers[0], "session.info", session_id=k)
+                        for k in ids[j : j + 4]
+                    )
+                )
+            log("adopted", len(ids))
+        if INBOUND:
+            assert MIX
+            await wire.bind(desc["api_origin"], sid)
         for viewer in viewers:
             resume = await rpc(viewer, "session.resume", session_id=sid)
             assert resume["subscription_id"]
@@ -165,8 +198,9 @@ async def exercise(proc, desc):
             input_id="fan",
             text="Launch the test wave.",
         )
-        result = await workload(group, proc, viewers, sid, resume)
-        peer.cancel()
+        result = await workload(group, proc, viewers, sid, resume, desc["api_origin"])
+        for peer in peers:
+            peer.cancel()
         return result
 
 
@@ -304,9 +338,9 @@ assert not (PICKER and BIG) or FINISHED
 RECENT = "--recent-ids" in sys.argv
 assert not RECENT or PICKER
 PILOT = "--smoke" in sys.argv
-PERIOD = 5 if PILOT else 30
-WARM = 15 if PILOT else 120
-DURATION = 30 if PILOT else 600
+PERIOD = 10 if PILOT and INBOUND else 5 if PILOT else 30
+WARM = 30 if PILOT and INBOUND else 15 if PILOT else 120
+DURATION = 60 if PILOT and INBOUND else 30 if PILOT else 600
 turns = Counter()
 arrivals = []
 shapes = []
@@ -445,7 +479,11 @@ async def model(request):
             else:
                 assert kind == ("claude" if lane % 2 else "codex"), (lane, kind)
             if RESUME:
-                assert 420_000 <= len(raw) <= (760_000 if MIX else 570_000), (
+                assert (
+                    420_000
+                    <= len(raw)
+                    <= (1_300_000 if INBOUND else 760_000 if MIX else 570_000)
+                ), (
                     lane,
                     turn,
                     len(raw),
@@ -546,8 +584,8 @@ async def picker(viewer):
     schedule = sorted(
         ((i + 0.5) * 900 / count, kind, i)
         for kind, count in (
-            ("page", 237),
-            ("deep", 0 if RECENT else 25),
+            ("page", 480 if INBOUND else 237),
+            ("deep", 0 if RECENT else (53 if INBOUND else 25)),
             ("pin", 3),
             ("push", 2),
             ("edit", 73),
@@ -970,12 +1008,34 @@ def report(pid, sid, samples):
     )
 
 
-async def workload(group, proc, viewers, sid, resume):
+async def poll_inbound(viewer, origin):
+    counts = Counter()
+    async with aiohttp.ClientSession(
+        headers={"Authorization": "Bearer load40-key"}
+    ) as client:
+        for i in range(WARM + DURATION):
+            await until(start + i + 0.35)
+            async with client.get(origin + "/api/health") as response:
+                assert response.status == 200, (response.status, await response.text())
+                await response.read()
+            if i >= WARM:
+                counts["health"] += 1
+            if i % 5 == 2:
+                assert "sessions" in await rpc(viewer, "subagent.roster")
+                if i >= WARM:
+                    counts["subagent.roster"] += 1
+    assert counts == {"health": DURATION, "subagent.roster": DURATION // 5}
+    return counts
+
+
+async def workload(group, proc, viewers, sid, resume, origin):
     await asyncio.wait_for(barrier.wait(), 75)
     watchers = [
         group.create_task(monitor(v, sid, resume["replay_epoch"], i))
         for i, v in enumerate(viewers)
     ]
+    if INBOUND:
+        watchers.append(group.create_task(poll_inbound(viewers[0], origin)))
     if PICKER:
         watchers.append(group.create_task(picker(viewers[0])))
     samples = []
@@ -1001,7 +1061,21 @@ async def workload(group, proc, viewers, sid, resume):
                 "rss",
                 sample(proc.pid)[2],
             )
+    if INBOUND:
+        traffic = wire.counts(start + WARM, start + WARM + DURATION)
+        log("traffic", traffic)
     result = report(proc.pid, sid, samples)
+    if INBOUND:
+        result["device_counts"] = traffic
+        result["device_events"] = [
+            [t - start, kind, chunks, size] for t, kind, chunks, size in wire.EVENTS
+        ]
+        result["output_factor"] = tool_mix.FACTOR
+        assert (
+            traffic["kernel"] > 0
+            and traffic["direct"] == result["tools"]["terminal"]
+            and traffic["nested"] == result["tools"]["execute_code"]
+        ), traffic
     if counters:
         before, after = busy_edges[0], busy_edges[-1] if not PILOT else busy_sample()
         result["busy_edges"] = busy_edges

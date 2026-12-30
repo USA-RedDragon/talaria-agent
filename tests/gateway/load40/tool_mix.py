@@ -1,6 +1,11 @@
 """Fixed 400-response cycle, scaled from t267 dispatch closes (not log markers)."""
 
 from pathlib import Path
+import sys
+
+INBOUND = "--inbound" in sys.argv
+FACTOR = 4 if "--large-output" in sys.argv else 1
+assert FACTOR == 1 or INBOUND
 
 ROOT = Path("/work/files")
 
@@ -9,7 +14,7 @@ def prepare(home):
     for t in range(25):
         (ROOT / f"trial-{t}").write_text(
             "".join(
-                f"sample-{t}-{i} result: steady workspace measurement\n"
+                (f"sample-{t}-{i} result: steady workspace measurement" + "\n") * FACTOR
                 for i in range(320)
             )
         )
@@ -35,6 +40,11 @@ def verify(lane, t, name, args, val, sid):
             val["bytes_written"] and Path(args["path"]).read_text() == args["content"]
         )
     elif name == "execute_code":
+        if INBOUND:
+            for j in range(1 + int(slot(lane, t) % 3 == 0)):
+                assert (
+                    ROOT / f"proof-{lane}-{t}-{j}"
+                ).read_text() == f"verified {lane} {t}"
         assert (
             val["status"] == "success"
             and val["tool_calls_made"] == nested(lane, t)
@@ -88,9 +98,25 @@ for offset in range(1,{(count - 1) * 72},72):
 s=terminal('head -n 72 '+p)
 assert s['exit_code']==0 and 'sample-{t}-71 ' in s['output']
 print('verified-{lane}-{t}',len(s['output']))"""
+        if INBOUND:
+            code = f"""from hermes_tools import read_file,terminal,write_file
+p={path!r}
+for offset in range(1,{(count - 2 - int(n % 3 == 0)) * 12},12):
+ r=read_file(p,offset=offset*{FACTOR},limit={12 * FACTOR})
+ assert 'sample-{t}-' in r['content']
+for j in range({1 + int(n % 3 == 0)}):
+ w=write_file('{ROOT}/proof-{lane}-{t}-'+str(j),'verified {lane} {t}')
+ assert w['bytes_written']
+s=terminal('head -n {72 * FACTOR} '+p)
+assert s['exit_code']==0 and 'sample-{t}-71 ' in s['output']
+print('verified-{lane}-{t}',len(s['output']))"""
         primary = ("execute_code", dict(code=code))
     elif n < 309:
-        lines = (12, 72, 144, 288)[n % 4]
+        lines = (
+            (12, 72, 144, 288)[n % 4]
+            if not INBOUND
+            else (12, 12, 18, 240)[n % 4] * FACTOR
+        )
         primary = (
             "terminal",
             dict(
@@ -98,7 +124,7 @@ print('verified-{lane}-{t}',len(s['output']))"""
             ),
         )
     elif n < 395:
-        primary = ("read_file", dict(path=path, limit=60))
+        primary = ("read_file", dict(path=path, limit=60 * FACTOR))
     else:
         primary = todo
     # Permute second calls separately; never duplicate a tool within a batch.

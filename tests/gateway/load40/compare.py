@@ -22,6 +22,7 @@ def compare(runs):
         "coalesce",
         "child_history",
         "tool_mix",
+        "output_factor",
         "dispatches",
     ):
         if any(run.get(key) != runs[0].get(key) for run in runs):
