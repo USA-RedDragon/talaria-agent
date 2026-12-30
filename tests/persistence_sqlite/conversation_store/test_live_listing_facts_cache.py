@@ -1,9 +1,7 @@
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
-from statistics import median
 from threading import Barrier, Event
-from time import monotonic, thread_time_ns
 
 from persistence.conversation.sessions import NewSession
 from persistence.sqlite._state.trash import TRASH_PREFIX
@@ -48,31 +46,33 @@ def test_live_listing_reuses_rows_during_transcript_writes(backend, scope_a, mon
     writers = 20
     ready = Barrier(writers + 1, timeout=15)
     events = [Event() for _ in range(writers)]
-    start = monotonic() + 1.0
+    release = [Event() for _ in range(writers)]
 
     def append(i):
         with closing(sqlite3.connect(holder.db_path, timeout=10)) as conn:
             ready.wait()
-            deadline = start + i / 2.2
-            Event().wait(max(0.0, deadline - monotonic()))
+            assert release[i].wait(timeout=15)
             with conn:
                 conn.execute("INSERT INTO messages (session_id, role, content, timestamp) VALUES (?, 'assistant', 'test', ?)",
                              (ids[i], 100.0 + i))
                 conn.execute('UPDATE sessions SET message_count = message_count + 1 WHERE id = ?', (ids[i],))
             events[i].set()
 
-    samples = []
+    previous = first
     with ThreadPoolExecutor(max_workers=writers) as pool:
         futures = [pool.submit(append, i) for i in range(writers)]
         ready.wait()
         for i, event in enumerate(events):
+            release[i].set()
             assert event.wait(timeout=15)
-            start_cpu = thread_time_ns()
-            facts = read(ids)
-            samples.append(thread_time_ns() - start_cpu)
+            with _selects(holder, monkeypatch) as statements:
+                facts = read(ids)
+            assert len(statements) == 2
+            assert statements[1].count('chat-') == 1 and ids[i] in statements[1]
             assert len(facts.rows) == len(ids)
             assert facts.rows[ids[i]].message_count == 1
-            assert facts.rows[ids[-1]] == first.rows[ids[-1]]
+            assert all(row is previous.rows[sid] for sid, row in facts.rows.items() if sid != ids[i])
+            previous = facts
         for future in futures:
             future.result()
 
@@ -80,13 +80,9 @@ def test_live_listing_reuses_rows_during_transcript_writes(backend, scope_a, mon
     with _selects(holder, monkeypatch) as changed:
         assert read(ids).rows[ids[-1]].title == 'Renamed'
 
-    typical_ms = median(samples) / 1_000_000
-    print(f'live listing 1,800 sessions, 20 writers at 2.2 writes/s: {typical_ms:.2f} ms thread CPU/call; '
-          f'{len(stable)} warm, {len(changed)} changed SELECTs')
     assert (len(stable), len(changed)) == (1, 2)
     assert ids[-1] in changed[-1]
     assert ids[0] not in changed[-1]
-    assert typical_ms < 6.0
 
 
 def test_live_listing_refreshes_rows_and_external_facts(backend, scope_a):
