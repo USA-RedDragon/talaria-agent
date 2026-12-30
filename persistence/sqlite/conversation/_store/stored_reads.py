@@ -19,6 +19,7 @@ from session_rules.turns import flatten_message_text, project_compaction_message
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite._schema_ddl import _sql_json_extract
 from persistence.sqlite._state.common import _shape_preview
+from persistence.sqlite._transcript_counts import TRIGGER_SQL as _COUNT_TRIGGERS
 from persistence.sqlite.conversation._store.compaction_display import not_a_later_tool_copy_sql
 from persistence.sqlite.conversation._store.compression import _compression_tip_on
 from persistence.sqlite.conversation._store.local import POLICY_PREFIX
@@ -134,14 +135,27 @@ def transcript_cursor_state(holder: StoreHolder, session_id: str, through_id: in
     """``(live rows, inactive rows, transcript_revision)`` over *lineage_ids*: the session's own live rows with
     id <= *through_id* (only it is appended to) and every live row of its other segments; every inactive row;
     the summed revision."""
-    ids = list(lineage_ids) or [session_id]
-    marks = _placeholders(ids)
-    row = holder._read_one(
-        f"SELECT (SELECT COUNT(*) FROM messages WHERE session_id IN ({marks}) AND active = 1"
-        " AND (session_id <> ? OR id <= ?)),"
-        f" (SELECT COUNT(*) FROM messages WHERE session_id IN ({marks}) AND active = 0),"
-        f" (SELECT COALESCE(SUM(transcript_revision), 0) FROM sessions WHERE id IN ({marks}))",
-        (*ids, session_id, int(through_id), *ids, *ids))
+    args = {'ids': _ids(lineage_ids or [session_id]), 'target': session_id, 'through': int(through_id),
+            'triggers': json.dumps(_COUNT_TRIGGERS), 'expected': len(_COUNT_TRIGGERS)}
+    query = """WITH segments AS (SELECT value AS sid FROM json_each(:ids))
+        SELECT (SELECT COUNT(*) FROM messages WHERE session_id IN segments AND active = 1
+                AND (session_id <> :target OR id <= :through)),
+               (SELECT SUM({inactive}) FROM segments),
+               (SELECT COALESCE(SUM(transcript_revision), 0) FROM sessions WHERE id IN segments)"""
+    scan = '(SELECT COUNT(*) FROM messages WHERE session_id = sid AND active = 0)'
+    counted = f"""COALESCE(CASE WHEN (SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger'
+        AND name GLOB 'transcript_counts_*' AND sql IN (SELECT value FROM json_each(:triggers))) = :expected
+        THEN (SELECT inactive FROM transcript_counts WHERE session_id = sid) END, {scan})"""
+
+    def read(conn):
+        try:
+            return conn.execute(query.format(inactive=counted), args).fetchone()
+        except sqlite3.OperationalError as exc:
+            if str(exc) != 'no such table: transcript_counts':
+                raise
+            return conn.execute(query.format(inactive=scan), args).fetchone()
+
+    row = holder._read_retrying_ioerr(read)
     return int(row[0]), int(row[1]), int(row[2])
 
 

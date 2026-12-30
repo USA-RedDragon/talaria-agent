@@ -1212,6 +1212,8 @@ def _init_schema(holder: StoreHolder):
         _stamp_settled_fts_layout(holder, cursor)
     holder._conn.commit()
     # After the commit: the repair takes its own write transaction, and only once per store.
+    from ._transcript_counts import ensure_transcript_counts
+    ensure_transcript_counts(holder._conn)
     advance_legacy_refusal_repair(holder, holder._conn)
 
 

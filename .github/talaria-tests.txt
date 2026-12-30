@@ -602,6 +602,7 @@ tests/gateway/test_session_subagent_transcript.py
 tests/gateway/test_session_subagent_transcript_scope.py
 tests/gateway/test_session_transcript_poll.py
 tests/gateway/test_session_transcript_tool_details.py
+tests/gateway/test_transcript_cursor_cost.py
 tests/gateway/test_transcript_poll_policy.py
 tests/gateway/test_transcript_poll_scale.py
 tests/gateway/test_transcript_subagent_fleet_poll.py
@@ -937,6 +938,7 @@ tests/persistence_sqlite/conversation/test_system_prompt_storage.py
 tests/persistence_sqlite/conversation_store/test_compaction_authorship.py
 tests/persistence_sqlite/conversation_store/test_delegate_cascade.py
 tests/persistence_sqlite/conversation_store/test_empty_sweep_archived_transcript.py
+tests/persistence_sqlite/conversation_store/test_transcript_counts.py
 tests/persistence_sqlite/conversation_store/test_message_search.py
 tests/persistence_sqlite/conversation_store/test_session_delete.py
 tests/persistence_sqlite/conversation_store/test_session_listing.py
