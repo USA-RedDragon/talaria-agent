@@ -17,7 +17,7 @@ def test_dense_refresh_visits_shared_ancestor_chain_once(monkeypatch, change):
     elif change == "remove":
         data = {"entries": entries[:4]}
     else:
-        data = {"entries": [e.copy() for e in entries]}
+        data = {"entries": [dict(e, time=2) for e in entries]}
     visits = []
     ancestors = cp._ancestors
 

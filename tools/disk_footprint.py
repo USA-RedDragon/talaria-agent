@@ -37,6 +37,7 @@ REGENERABLE = ("target", "node_modules", "build", "dist", ".venv", "venv", "__py
                ".next", ".tox")
 _LOCK = threading.RLock()
 _CACHE: dict[str, dict] = {}
+_PENDING: dict[str, dict] = {}
 _INFLIGHT: set[str] = set()
 _NEXT: dict[str, float] = {}
 DEBOUNCE_S = 15.0
@@ -83,6 +84,7 @@ def settings() -> Settings:
 def reset() -> None:
     with _LOCK:
         _CACHE.clear()
+        _PENDING.clear()
         _decoded_state.cache_clear()
         _SUMMARY.clear()
         _INFLIGHT.clear()
@@ -135,14 +137,59 @@ def _batches(paths):
         yield batch
 
 
+def _same(entry, prior):
+    if not prior or "covered" not in entry or "covered" not in prior:
+        return entry == prior
+    left, right = cp.cold.children(entry), cp.cold.children(prior)
+    if left is right:
+        return entry == prior
+    if len(left) != len(right):
+        return False
+    if not isinstance(left, list) or not isinstance(right, list):
+        left, right = tuple(left), tuple(right)
+    return left == right and {**entry, "covered": None} == {**prior, "covered": None}
+
+
+def _aligned(previous, before, after):
+    """Fast path for copy-on-write replacements in place and appends, without rebuilding the path index."""
+    before, after = cp.cold.stored(before), cp.cold.stored(after)
+    if not isinstance(before, list) or not isinstance(after, list) or len(before) > len(after):
+        return None
+    updates = {}
+    for old, new in zip(before, after):
+        if old is new or (type(old) is tuple and type(new) is tuple):
+            continue
+        if not isinstance(new, dict) or not new.get("exists", True):
+            return None
+        p = new.get("path")
+        if not isinstance(old, dict) or not isinstance(p, str) or previous.get(p) is not old:
+            return None
+        updates[p] = new
+    for new in after[len(before):]:
+        if not isinstance(new, dict) or not new.get("exists", True):
+            continue
+        p = new.get("path")
+        if not cp._valid_path(p) or p.startswith(cp.VOLUME_PREFIX):
+            continue
+        if p in previous or p in updates:
+            return None
+        updates[p] = new
+    return updates
+
+
 def _changes(data: dict, old: dict, full: bool) -> tuple[dict, set, set, bool]:
     previous = old.get("rows", {})
     prior = old.get("data", {})
     finished = set(data.get("finished") or ()) - set(prior.get("finished") or ())
     dirty = set()
     unique = True
-    if not full and data["entries"] is prior.get("entries") and old.get("unique"):
-        rows = previous
+    updates = None
+    removed = set()
+    if not full and old.get("unique"):
+        updates = {} if data["entries"] is prior["entries"] else _aligned(previous, prior["entries"], data["entries"])
+    if updates is not None:
+        rows = previous | updates if updates else previous
+        dirty.update(p for p, entry in updates.items() if not _same(entry, previous.get(p)))
         if finished:
             dirty.update(p for p, entry in rows.items() if entry.get("by") in finished)
     else:
@@ -153,7 +200,8 @@ def _changes(data: dict, old: dict, full: bool) -> tuple[dict, set, set, bool]:
             p = entry.get("path")
             if not isinstance(p, str):
                 continue
-            if entry is not previous.get(p):
+            prior_row = previous.get(p)
+            if entry is not prior_row and not _same(entry, prior_row):
                 if not cp._valid_path(p) or p.startswith(cp.VOLUME_PREFIX):
                     continue
                 dirty.add(p)
@@ -162,7 +210,8 @@ def _changes(data: dict, old: dict, full: bool) -> tuple[dict, set, set, bool]:
             if p in rows:
                 unique = False
             rows[p] = entry
-    removed = previous.keys() - rows.keys() if previous and rows is not previous and not full else set()
+        if previous and not full:
+            removed = previous.keys() - rows.keys()
     if previous and not full and len(dirty) < len(rows):
         parents = set(map(posixpath.dirname, dirty))
         parents.update(map(posixpath.dirname, removed))
@@ -217,6 +266,28 @@ def _measure(run, batch, big, result):
         raise OSError("missing footprint rows")
 
 
+def _roots(rows, old, dirty, removed):
+    """Keep the ledger order for probes. Only removing a visible root can expose old descendants."""
+    previous = old.get("roots")
+    if previous is None or not removed.isdisjoint(previous) or any(p.endswith("/") for p in removed):
+        candidates = rows
+    elif len(rows) + len(removed) == len(old["rows"]):
+        return previous
+    else:
+        added = {p for p in dirty if p not in old["rows"]}
+        candidates = dict.fromkeys(p for p in rows if p in previous or p in added)
+    if any(p.endswith("/") for p in candidates):
+        hidden = cp._Coverage.build(set(rows), None).hidden
+        return dict.fromkeys(p for p in rows if p not in hidden)
+    roots = set()
+    last = None
+    for p in sorted(candidates, key=lambda p: p + "/"):
+        if last is None or not p.startswith(last):
+            roots.add(p)
+            last = p + "/"
+    return dict.fromkeys(p for p in candidates if p in roots)
+
+
 def refresh(agent: Any, run: Any, now: Optional[float] = None) -> bool:
     """Publish one complete measurement. Only trust directory sizes until their next descendant edit."""
     key = cp.chat_key(agent)
@@ -227,12 +298,26 @@ def refresh(agent: Any, run: Any, now: Optional[float] = None) -> bool:
     data = cp._snapshot(key)
     with _LOCK:
         old = _CACHE.get(key, {})
+        partial = _PENDING.get(key)
+        if partial and now - partial["at"] < s.cache_s and partial["step"] == s.step_bytes:
+            old = partial
     expired = not old or now - old["at"] >= s.cache_s
     full = not old or (expired and old["data"] is data) or s.step_bytes != old["step"]
     rows, dirty, removed, unique = _changes(data, old, full)
+    roots = _roots(rows, {} if full else old, dirty, removed)
+    if not full:
+        prior = old["roots"]
+        if prior is not roots:
+            dirty.update(roots.keys() - prior.keys())
+            removed.update(prior.keys() - roots.keys())
+        dirty.update(old.get("remaining", ()))
+        for root in roots:
+            if root.endswith("/") and any(p.startswith(root.rstrip("/") + "/") for p in dirty | removed):
+                dirty.add(root)
+    dirty.intersection_update(roots.keys())
     big = {p for p in dirty if rows[p].get("dir") and int(rows[p].get("size") or 0) >= s.step_bytes // 5}
     result = {"at": now, "step": s.step_bytes, "unique": unique,
-              "rows": rows, "data": data, "home": old.get("home", "")}
+              "rows": rows, "data": data, "roots": roots, "home": old.get("home", "")}
     discard = dirty | removed if removed else dirty
     for name in ("sizes", "fs", "regen", "stamps"):
         previous = old.get(name, {})
@@ -248,9 +333,11 @@ def refresh(agent: Any, run: Any, now: Optional[float] = None) -> bool:
     if not full and discard:
         result["gone"] = old["gone"] - discard
     try:
-        changed = (p for p in rows if p in dirty) if dirty else ()
+        changed = (p for p in roots if p in dirty) if dirty else ()
         for batch in _batches(changed):
-            candidates = [] if full or expired else [p for p in batch if p in old["stamps"]]
+            candidates = [] if full or expired else [
+                p for p in batch if p in old["stamps"] and p not in old.get("remaining", ())
+            ]
             stamps = _stamps(run, candidates) if candidates else {}
             pending = []
             for p in batch:
@@ -263,12 +350,19 @@ def refresh(agent: Any, run: Any, now: Optional[float] = None) -> bool:
                     pending.append(p)
             if pending:
                 _measure(run, pending, big, result)
+            dirty.difference_update(batch)
         if rows and (full or not result["home"]):
             result["home"] = cp._home(run)
     except Exception:
+        result["remaining"] = dirty
+        if "remaining" in old and not full:
+            result["at"] = old["at"]
+        with _LOCK:
+            _PENDING[key] = result
         logger.debug("disk footprint: probe failed", exc_info=True)
         return False
     with _LOCK:
+        _PENDING.pop(key, None)
         _CACHE[key] = result
     return True
 
