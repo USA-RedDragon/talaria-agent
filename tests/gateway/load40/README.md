@@ -52,3 +52,18 @@ For this arm, `tool_count`, `tools`, `tool_closes`, per-tool rates and minute co
 This arm adds `/api/health` every second and `subagent.roster` every five seconds. With `--picker`, it adopts 1,024 existing synthetic sessions via `session.info` before the barrier, crossing two 512-session live listing batch boundaries. Pairing three facts jobs and one live page job with one stored job targets 2.5 worker jobs per list. The standard full picker arm makes 716 list calls in 600 s. These and ~4.5 device exits and ~15.5 output frames per response approximate a different observation window than the dispatch mix; they are not measured production payload sizes or a claim about actual session inventory. Output frames are not TCP receive callbacks. The device-side subprocesses and peer are outside the measured gateway PID.
 
 `--busy` (Linux x86-64 with per-task perf access) reports per-CPU non-idle, non-iowait seconds from `/proc/stat`, subtracting inherited task clocks for the whole replay tree across the measured window. The remainder includes other processes and interrupt time; kernel accounting granularity may cause small discrepancies. This does not adjust PID mCPU.
+
+## Standalone Leftovers replay
+
+Use an existing private scratch directory for `TMPDIR`, a populated `VIRTUAL_ENV` and one checkout for `PYTHONPATH`. Run from the fixture checkout. Each invocation starts a network-isolated process on CPU 20 (`LOAD40_CPUS` overrides), creates a new private home under scratch, seeds it and removes it on exit. No gateway, credentials, plugin or provider required.
+
+```sh
+PYTHONPATH="$PWD" bash tests/gateway/load40/leftovers.sh
+PYTHONPATH="$PWD" bash tests/gateway/load40/leftovers.sh --counts
+```
+
+`--smoke` reduces the ledger and lane widths; it does **not** overflow the command caches. The full run seeds 15,896 SQLite sessions, 5,278 direct siblings in the shared chat, and 640 other chat ledgers. `setup.ledger` measures the first shared read, `setup.foreign` the first cross-chat index check with that ledger loaded. One sparse turn primes the remaining paths. All timings are process CPU milliseconds, including worker threads and the in-process device stand-in. File operations use the real shell backend through command preparation, then return synthetic responses instead of running a shell.
+
+The warm `sparse` and `broad` cases run seven lanes with 12 existing traces each and one lane with 40,000 distinct traces, respectively. Half the stored commands launch background jobs and one in ten sets `GOCACHE=/cc`. Each models seven outputs: create files, list, list again after another sibling writes and the backend's GOCACHE changes, attempt a final answer, bulk delete, keep and finish. The first list must settle a missing path. A foreign chat newly holding one target must prevent deletion of both that file and its containing directory. `tool_ms_per_call` divides CPU in four registered tool dispatches per lane by **all seven** scripted outputs per lane. `gate_ms_per_call` counts the two stop checks separately. Neither includes the creation, background edits or lifecycle marks. These are synthetic stress cases, not estimates of live tool frequency.
+
+Use `--counts` separately for per-visit shlex constructions, non-EOF tokens, cache hit/miss deltas, Python `os.stat` calls, `stat_paths` calls and path counts, and background-rewrite inputs. Missing counters have no observations. Never compare instrumented CPU with the timing run.
