@@ -137,14 +137,48 @@ async def exercise(proc, desc):
         return result
 
 
+def busy_counters():
+    # Optional Linux/x86-64 per-CPU task clocks for this process and all
+    # descendants. Open before creating the driver threads or gateway.
+    import ctypes
+    import struct
+
+    assert os.uname().machine == "x86_64"
+    libc = ctypes.CDLL(None, use_errno=True)
+    # PERF_TYPE_SOFTWARE, VER0, TASK_CLOCK, inherit; pid=0, CLOEXEC.
+    attr = struct.pack("IIQQQQQ", 1, 64, 1, 0, 0, 0, 2) + bytes(16)
+    counters = {}
+    for cpu in sorted(os.sched_getaffinity(0)):
+        fd = libc.syscall(298, ctypes.c_char_p(attr), 0, cpu, -1, 8)
+        if fd < 0:
+            raise OSError(ctypes.get_errno(), "perf_event_open task clock")
+        counters[f"cpu{cpu}"] = fd
+    return counters
+
+
+def busy_sample():
+    hz = os.sysconf("SC_CLK_TCK")
+    sample = {}
+    for line in Path("/proc/stat").read_text().splitlines():
+        cpu, *values = line.split()
+        if cpu in counters:
+            ticks = list(map(int, values))
+            # user, nice, system, irq, softirq, steal. Exclude idle and iowait.
+            total = (sum(ticks[:3]) + sum(ticks[5:8])) / hz
+            own = int.from_bytes(os.read(counters[cpu], 8), "little") / 1e9
+            sample[cpu] = (total, own)
+    assert sample.keys() == counters.keys()
+    return sample
+
+
 async def main():
     env = setup()
     await asyncio.to_thread(
         subprocess.run,
-        [sys.executable, "/fixture/seed.py"],
+        [sys.executable, "/fixture/seed.py", *sys.argv[3:]],
         env=dict(os.environ, HERMES_HOME=str(HOME)),
         check=True,
-        timeout=45,
+        timeout=120 if PICKER else 45,
     )
     app = web.Application(client_max_size=32 << 20)
     app.router.add_post("/{path:.*}", model)
@@ -172,6 +206,10 @@ CHECKPOINT = "--checkpoint" in sys.argv
 BIG = "--big-parent" in sys.argv
 FINISHED = "--finished" in sys.argv
 assert not FINISHED or BIG
+PICKER = "--picker" in sys.argv
+assert not (PICKER and BIG) or FINISHED
+RECENT = "--recent-ids" in sys.argv
+assert not RECENT or PICKER
 PILOT = "--smoke" in sys.argv
 PERIOD = 5 if PILOT else 30
 WARM = 15 if PILOT else 120
@@ -350,11 +388,71 @@ async def model(request):
         raise
 
 
+async def picker(viewer):
+    schedule = sorted(
+        ((i + 0.5) * 900 / count, kind, i)
+        for kind, count in (
+            ("page", 237),
+            ("deep", 0 if RECENT else 25),
+            ("pin", 3),
+            ("push", 2),
+            ("edit", 73),
+        )
+        for i in range(count)
+    )
+    counts = Counter()
+    sizes = Counter()
+    db = sqlite3.connect(HOME / "state.db")
+    try:
+        target = db.execute(
+            "SELECT id FROM sessions WHERE title='Stored chat 1808'"
+        ).fetchone()[0]
+        for offset, kind, i in schedule:
+            if offset >= WARM + DURATION:
+                break
+            await until(start + offset)
+            if kind == "edit":
+                with db:
+                    assert (
+                        db.execute(
+                            "UPDATE sessions SET title=? WHERE id=?",
+                            (f"Edit {i}", target),
+                        ).rowcount
+                        == 1
+                    )
+                continue
+            limit = 20000 if kind == "deep" else 200
+            calls = []
+            if kind == "pin":
+                calls.append(dict(scope="stored", limit=1, session_ids=["chat-0"]))
+                if i == 0:
+                    calls.extend(
+                        dict(scope="live", limit=1000, include_hidden=hidden)
+                        for hidden in (True, False)
+                    )
+            else:
+                if kind != "push":
+                    calls.append(dict(scope="stored", limit=limit))
+                calls.append(dict(scope="live", limit=limit, include_hidden=True))
+            for params in calls:
+                result = await rpc(viewer, "session.list", picker=True, **params)
+                assert result["scope"] == params["scope"]
+                size = len(result["sessions"])
+                if params["scope"] == "stored":
+                    assert size == min(params["limit"], 2019), (kind, size)
+                if offset >= WARM:
+                    counts["session.list"] += 1
+                    sizes[f"{kind}:{params['scope']}:{size}"] += 1
+    finally:
+        db.close()
+    return dict(rpcs=counts, pages=sizes)
+
+
 async def monitor(viewer, sid, epoch, index):
     rates = {
         "session.info": 170,
         "session.transcript": 163,
-        "session.list": 51,
+        "session.list": 0 if PICKER else 51,
         "subagent.list": 10,
         "session.resume": 6,
         "session.events.since": 63,
@@ -362,6 +460,7 @@ async def monitor(viewer, sid, epoch, index):
     schedule = sorted(
         ((n + 0.25 + 0.5 * index) * 314 / count, key, n)
         for key, count in rates.items()
+        if count
         for n in range(1 + (WARM + DURATION) * count // 314)
     )
     events = Counter()
@@ -458,6 +557,9 @@ def seed_checkpoints():
             "SELECT json_extract(record_json, '$.session_id'), length(cast(record_json as blob)) FROM resumable_subagents WHERE state='running'"
         ).fetchall()
         assert len(children) == LANES
+        assert not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='sqlite_stat1'"
+        ).fetchone()
         log("run bytes", sorted({size for _, size in children}))
         db.executemany(
             "INSERT INTO sessions(id,source,parent_session_id,model_config,started_at,ended_at) VALUES (?, 'subagent', 'chat-0', ?, 1, 2)",
@@ -472,7 +574,7 @@ def seed_checkpoints():
                         )
                     ),
                 )
-                for i in range(5000)
+                for i in range(0 if FINISHED else 5000)
             ),
         )
         db.executemany(
@@ -566,6 +668,9 @@ def verify(sid):
         if name == "leftovers":
             assert val["ok"] and val["chat"] == sid, val
     if CHECKPOINT:
+        assert not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='sqlite_stat1'"
+        ).fetchone()
         latest = ((WARM + DURATION) // PERIOD - 1) % 2
         cwd = str(WORK / f"dir-{latest}")
         assert (
@@ -671,13 +776,21 @@ async def workload(group, proc, viewers, sid, resume):
         group.create_task(monitor(v, sid, resume["replay_epoch"], i))
         for i, v in enumerate(viewers)
     ]
+    if PICKER:
+        watchers.append(group.create_task(picker(viewers[0])))
     samples = []
+    publications = {}
+    busy_edges = []
     for i in range(WARM + DURATION + 1):
         await until(start + i)
         assert not errors and proc.poll() is None, errors[:2]
+        if counters and i >= WARM and (i - WARM) % 60 == 0:
+            busy_edges.append(busy_sample())
         if i >= WARM:
             samples.append(sample(proc.pid))
         if i % 60 == 0:
+            if counters and (publication := phases()):
+                publications[publication["generated"]] = publication["raw_window"]
             log(
                 "elapsed",
                 i,
@@ -689,10 +802,54 @@ async def workload(group, proc, viewers, sid, resume):
                 sample(proc.pid)[2],
             )
     result = report(proc.pid, sid, samples)
+    if counters:
+        before, after = busy_edges[0], busy_edges[-1] if not PILOT else busy_sample()
+        result["busy_edges"] = busy_edges
+        result["publications"] = list(publications.values())
+        result["steady_start_unix"] = start + WARM + time.time() - CLOCK()
+        result["busy_seconds"] = {
+            cpu: dict(
+                total=total - before[cpu][0],
+                fixture=own - before[cpu][1],
+                other=total - before[cpu][0] - own + before[cpu][1],
+            )
+            for cpu, (total, own) in after.items()
+        }
+        log("busy_seconds", result["busy_seconds"])
     if BIG:
         result["finished_children"] = 5000 if FINISHED else 0
         result["history"] = json.loads(Path("/work/history.json").read_text())
+    if PICKER:
+        result["picker"] = "recent-ids" if RECENT else "deep"
     result["checkpoint"] = CHECKPOINT
+    result["log_errors"] = {
+        path.name: sum(
+            bool(re.search(r"\b(?:ERROR|CRITICAL)\b|^Traceback ", line))
+            for line in path.read_text(errors="replace").splitlines()
+        )
+        for path in (
+            HOME / "restart.log",
+            HOME / "logs/agent.log",
+            HOME / "logs/gateway.log",
+        )
+        if path.is_file()
+    }
+    log("log error markers", result["log_errors"])
+    if "--plugins" in sys.argv:
+        plugins = json.loads(Path("/work/plugins").read_text())
+        log("plugins", plugins)
+        assert set(plugins) == {
+            "device",
+            "advanced-delegation",
+            "hermes-mobile-app-connector",
+            "project-memory",
+            "subagent-routes",
+            "claude-accounts",
+            "claude-subscription-directsdk-experimental",
+            "load40",
+        }
+        assert all(v == [True, False, None] for v in plugins.values())
+        result["plugins"] = plugins
     result["shapes"] = shapes
     result["tool_closes"] = [
         [t + time.time() - CLOCK(), name] for t, _, _, name in accepted
@@ -702,4 +859,5 @@ async def workload(group, proc, viewers, sid, resume):
 
 
 if __name__ == "__main__":
+    counters = busy_counters() if "--busy" in sys.argv else {}
     print(json.dumps(asyncio.run(main())))

@@ -1,6 +1,9 @@
 import asyncio
 import pathlib
 import shutil
+import subprocess
+import sys
+import os
 
 import aiohttp
 
@@ -11,11 +14,30 @@ _TOKEN = "load40-local-device-token"
 
 
 def configure(home: pathlib.Path) -> None:
-    shutil.copytree("/plugin", home / "plugins" / "device", dirs_exist_ok=True)
+    dest = home / "plugins"
+    extra = []
+    if pathlib.Path("/talaria").is_file():
+        env = dict(os.environ, PATH="/install:" + os.environ["PATH"])
+        commands = [
+            ["/talaria", "plugin", "install", "--dest", dest / "device"],
+            ["talaria-install-plugins", dest],
+        ]
+        for name in ("advanced-delegation", "hermes-mobile-app-connector"):
+            commands.append(["talaria-install-plugin", "/" + name, dest / name])
+        for command in commands:
+            subprocess.run(command, env=env, check=True, stdout=sys.stderr, timeout=25)
+        extra = sorted(
+            f.name
+            for f in dest.iterdir()
+            if f.is_dir() and f.name not in ("device", "load40")
+        )
+    else:
+        shutil.copytree("/plugin", dest / "device", dirs_exist_ok=True)
     path = home / "config.yaml"
     config = (hermes_yaml.safe_load(path.read_bytes()) or {}) if path.exists() else {}
     plugins = config.setdefault("plugins", {})
     enabled = plugins.setdefault("enabled", [])
+    enabled.extend(extra)
     if "device" not in enabled:
         enabled.append("device")
     entry = plugins.setdefault("entries", {}).setdefault("device", {})

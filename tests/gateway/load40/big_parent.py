@@ -267,6 +267,17 @@ def finished_children(db, parent):
     )
     assert db.execute("SELECT count(*) FROM delegation_result_inbox").fetchone()[0] == 4
     catalog(db)
+    if "--picker" in sys.argv:
+        db.execute(
+            "UPDATE sessions SET source='tool' WHERE id GLOB 'stub-*' OR id GLOB 'archive-*'"
+        )
+        assert (
+            db.execute(
+                "SELECT count(*) FROM sessions WHERE source NOT IN ('tool','subagent')"
+            ).fetchone()[0]
+            == 2024
+        )
+        assert db.execute("SELECT count(*) FROM sessions").fetchone()[0] == 15896
     db.commit()
     db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     print("finished children DB MiB", DB.stat().st_size / 2**20, file=sys.stderr)
