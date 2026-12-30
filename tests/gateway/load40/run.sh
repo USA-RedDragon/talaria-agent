@@ -12,7 +12,9 @@ if [[ " $* " == *" --big-parent "* ]]; then
   work=3355443200
   tmp=134217728
 fi
-exec taskset -c 9-16 bwrap --die-with-parent --unshare-all --clearenv \
+cpus=9-16
+if [[ " $* " == *" --picker "* ]]; then cpus=9-12; fi
+exec taskset -c "$cpus" bwrap --die-with-parent --unshare-all --clearenv \
   --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
   --ro-bind /etc /etc --ro-bind "$here/hosts" /etc/hosts --proc /proc --dev /dev --tmpfs /run --size "$tmp" --tmpfs /tmp \
   --size "$work" --tmpfs /work --dir /work/user --dir /work/state --dir /work/files \

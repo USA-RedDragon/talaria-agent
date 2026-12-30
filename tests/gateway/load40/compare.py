@@ -17,6 +17,8 @@ def compare(runs):
         raise ValueError("unmatched finished children")
     if any(run.get("history") != runs[0].get("history") for run in runs):
         raise ValueError("unmatched history")
+    if any(run.get("picker") != runs[0].get("picker") for run in runs):
+        raise ValueError("unmatched picker cadence")
     for run in runs:
         if not (
             run["warmup"] == 120

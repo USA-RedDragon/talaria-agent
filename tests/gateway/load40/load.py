@@ -31,7 +31,7 @@ def log(*args):
 
 def setup():
     assert socket.if_nameindex() == [(1, "lo")]
-    assert os.sched_getaffinity(0) == set(range(9, 17))
+    assert os.sched_getaffinity(0) == set(range(9, 13 if PICKER else 17))
     assert "HERMES_HOME" not in os.environ
     for i in range(2, 40, 6):
         (WORK / f"row-{i}--1").write_text(f"report {i} -1")
@@ -136,10 +136,10 @@ async def main():
     env = setup()
     await asyncio.to_thread(
         subprocess.run,
-        [sys.executable, "/fixture/seed.py"],
+        [sys.executable, "/fixture/seed.py", *sys.argv[3:]],
         env=dict(os.environ, HERMES_HOME=str(HOME)),
         check=True,
-        timeout=45,
+        timeout=120 if PICKER else 45,
     )
     app = web.Application(client_max_size=32 << 20)
     app.router.add_post("/{path:.*}", model)
@@ -166,6 +166,10 @@ LANES = 40
 BIG = "--big-parent" in sys.argv
 FINISHED = "--finished" in sys.argv
 assert not FINISHED or BIG
+PICKER = "--picker" in sys.argv
+assert not PICKER or not BIG
+RECENT = "--recent-ids" in sys.argv
+assert not RECENT or PICKER
 PILOT = "--smoke" in sys.argv
 PERIOD = 5 if PILOT else 30
 WARM = 15 if PILOT else 120
@@ -332,11 +336,71 @@ async def model(request):
         raise
 
 
+async def picker(viewer):
+    schedule = sorted(
+        ((i + 0.5) * 900 / count, kind, i)
+        for kind, count in (
+            ("page", 237),
+            ("deep", 0 if RECENT else 25),
+            ("pin", 3),
+            ("push", 2),
+            ("edit", 73),
+        )
+        for i in range(count)
+    )
+    counts = Counter()
+    sizes = Counter()
+    db = sqlite3.connect(HOME / "state.db")
+    try:
+        target = db.execute(
+            "SELECT id FROM sessions WHERE title='Stored chat 1808'"
+        ).fetchone()[0]
+        for offset, kind, i in schedule:
+            if offset >= WARM + DURATION:
+                break
+            await until(start + offset)
+            if kind == "edit":
+                with db:
+                    assert (
+                        db.execute(
+                            "UPDATE sessions SET title=? WHERE id=?",
+                            (f"Edit {i}", target),
+                        ).rowcount
+                        == 1
+                    )
+                continue
+            limit = 20000 if kind == "deep" else 200
+            calls = []
+            if kind == "pin":
+                calls.append(dict(scope="stored", limit=1, session_ids=["chat-0"]))
+                if i == 0:
+                    calls.extend(
+                        dict(scope="live", limit=1000, include_hidden=hidden)
+                        for hidden in (True, False)
+                    )
+            else:
+                if kind != "push":
+                    calls.append(dict(scope="stored", limit=limit))
+                calls.append(dict(scope="live", limit=limit, include_hidden=True))
+            for params in calls:
+                result = await rpc(viewer, "session.list", picker=True, **params)
+                assert result["scope"] == params["scope"]
+                size = len(result["sessions"])
+                if params["scope"] == "stored":
+                    assert size == min(params["limit"], 2019), (kind, size)
+                if offset >= WARM:
+                    counts["session.list"] += 1
+                    sizes[f"{kind}:{params['scope']}:{size}"] += 1
+    finally:
+        db.close()
+    return dict(rpcs=counts, pages=sizes)
+
+
 async def monitor(viewer, sid, epoch, index):
     rates = {
         "session.info": 170,
         "session.transcript": 163,
-        "session.list": 51,
+        "session.list": 0 if PICKER else 51,
         "subagent.list": 10,
         "session.resume": 6,
         "session.events.since": 63,
@@ -344,6 +408,7 @@ async def monitor(viewer, sid, epoch, index):
     schedule = sorted(
         ((n + 0.25 + 0.5 * index) * 314 / count, key, n)
         for key, count in rates.items()
+        if count
         for n in range(1 + (WARM + DURATION) * count // 314)
     )
     events = Counter()
@@ -594,6 +659,8 @@ async def workload(group, proc, viewers, sid, resume):
         group.create_task(monitor(v, sid, resume["replay_epoch"], i))
         for i, v in enumerate(viewers)
     ]
+    if PICKER:
+        watchers.append(group.create_task(picker(viewers[0])))
     samples = []
     for i in range(WARM + DURATION + 1):
         await until(start + i)
@@ -615,6 +682,8 @@ async def workload(group, proc, viewers, sid, resume):
     if BIG:
         result["finished_children"] = 5000 if FINISHED else 0
         result["history"] = json.loads(Path("/work/history.json").read_text())
+    if PICKER:
+        result["picker"] = "recent-ids" if RECENT else "deep"
     result["shapes"] = shapes
     result["tool_closes"] = [
         [t + time.time() - CLOCK(), name] for t, l, i, name in accepted
