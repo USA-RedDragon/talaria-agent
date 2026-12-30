@@ -553,6 +553,7 @@ tests/gateway/test_session_cron.py
 tests/gateway/test_session_deferred_pick_restart.py
 tests/gateway/test_session_deferred_reasoning.py
 tests/gateway/test_session_end_delegations.py
+tests/gateway/test_session_event_retention.py
 tests/gateway/test_session_events_release.py
 tests/gateway/test_session_group_controls.py
 tests/gateway/test_session_group_peer_approvals.py

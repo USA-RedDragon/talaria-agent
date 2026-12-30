@@ -317,7 +317,12 @@ async def settle_and_deliver(authority, live, ref, row, response, outcome):
             # a versioned viewer fence would discard them as late frames.
             from gateway.session_events import async_locked
             async with async_locked(live.event_stream.lock):
-                live.event_stream.execution = {}
+                stream = live.event_stream
+                if settled is not None:
+                    stream.retire_turn(row['generation'])
+                if (stream.execution.get('admission_id', admission_id) == admission_id
+                        and stream.execution.get('execution_generation', row['generation']) == row['generation']):
+                    stream.execution = {}
             authority.pending_stops.pop(ref.session_id, None)
             authority.pending_stop_causes.pop(ref.session_id, None)
             authority.pending_steers.pop(ref.session_id, None)

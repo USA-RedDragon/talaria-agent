@@ -1585,6 +1585,9 @@ async def _pick_up_inner(remote: _Remote) -> None:
         if live is None:
             continue
         ref = SessionRef(authority.profile_id, session_id)
+        if row is not None and row["status"] not in ("started", "queued", "unknown"):
+            with live.event_stream.lock:
+                live.event_stream.retire_turn(remote.turns[aid]["generation"])
         if row is not None and row["status"] == "queued":
             record = await _in_carry_worker(authority_persistence(authority).admissions.resume_record, admission_id=aid)
             if isinstance(record, dict):

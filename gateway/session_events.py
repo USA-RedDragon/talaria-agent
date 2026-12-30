@@ -171,6 +171,14 @@ class SessionEvents:
             tools = list(progress['tools'].values())
             return {'progress_at': progress['at'], **({'tool': tools[-1]} if tools else {})}
 
+    def retire_turn(self, generation):
+        if self._turn is not None and self._turn['generation'] == generation:
+            self._turn = None
+        if self._reply is not None and self._reply['generation'] == generation:
+            self._reply = None
+        if self._progress is not None and self._progress['generation'] == generation:
+            self._progress = None
+
     def release(self):
         """The session ended with no viewer left (it may stay resumable): free its replay frames
         now. A later publish or attach finds them gone and starts a new epoch, as after eviction."""

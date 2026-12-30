@@ -88,7 +88,7 @@ async def test_resume_mid_turn_shows_every_tool_call_and_the_whole_reply(tmp_pat
 
     def run():
         authority, sid = holder['authority'], 'chat'
-        generation = authority.executing[sid]
+        generation = holder['generation'] = authority.executing[sid]
         for i, (kind, payload) in enumerate(steps):
             authority.publish_execution(sid, generation, kind, payload)
             if i == len(steps) // 2:
@@ -146,6 +146,11 @@ async def test_resume_mid_turn_shows_every_tool_call_and_the_whole_reply(tmp_pat
             text = ''.join(f['payload']['text'] for f in frames if f['type'] == 'message.delta')
             assert tools == want_tools, f'joined at {snap["last_sequence"]}: tools {tools[:3]}...'
             assert text == want_text, f'joined at {snap["last_sequence"]}: {len(text)} of {len(want_text)} chars'
+        stream = authority.sessions['chat'].event_stream
+        with stream.lock:
+            assert 'chat' not in authority.executing and not stream.execution
+            assert not stream.turn_for(holder['generation']), 'settled execution still owns tool frames'
+            assert not stream.reply_for(holder['generation'])
     finally:
         for _, conn, _ in joined:
             await conn.close()
