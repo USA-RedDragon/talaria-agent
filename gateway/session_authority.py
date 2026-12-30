@@ -549,8 +549,8 @@ class SessionAuthority:
                     reply = live.event_stream.reply_for(active_generation) if active_generation is not None else ''
                     inflight = {'text': reply, 'sequence': sequence} if reply else None
                     # The running turn's frames up to the same sequence: the viewer shows them, then the frames after.
-                    frames = live.event_stream.turn_for(active_generation) if active_generation is not None else []
-                    turn = {'events': frames, 'sequence': sequence} if active_generation is not None else None
+                    frozen = live.event_stream.freeze_turn(active_generation) if active_generation is not None else None
+                    turn = {'events': [], 'sequence': sequence} if active_generation is not None else None
                     snapshot = SubscriptionSnapshot(subscription, handle, epoch, sequence, rows,
                                                 tuple(self._pending_receipt(r) for r in pending_rows(self, ref)), prompts,
                                                 transcript_target=target, inflight_reply=inflight, inflight_turn=turn,
@@ -562,6 +562,8 @@ class SessionAuthority:
         note_stage('locked', time.perf_counter() - locked)
         from gateway.session_viewer_close import cancel_persisted_close
         with stage('tail'):
+            if frozen is not None:
+                turn['events'] = await asyncio.to_thread(live.event_stream.project_turn, frozen)
             await asyncio.to_thread(cancel_persisted_close, self, ref.session_id)  # the viewer cancels it
             from gateway.session_deferred_pick import reask_on_attach
             await reask_on_attach(self, ref, live)

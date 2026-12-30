@@ -1,8 +1,12 @@
 """Authority-local subscription ordering over the existing bounded transports/replay."""
 import asyncio
+from collections import deque
 from contextlib import asynccontextmanager
 from copy import deepcopy
+import json
 import logging
+import mmap
+import tempfile
 import threading
 import time
 import uuid
@@ -70,64 +74,109 @@ class SessionEvents:
         # there already.
         self.origin = None
 
-    # The most a running turn's frames keep; past it the oldest tool results are shortened.
     TURN_BYTES = 4 << 20
     TURN_RESULT_KEEP = 4096
+    TURN_HOT_BYTES = 64 << 10
+    TURN_HOT_FRAMES = 256
 
     def note_turn(self, generation, event_type, payload):
-        """Record one execution frame for ``turn_for`` (the caller holds ``lock`` right after the frame's
-        ``publish``, so ``sequence`` is the frame's and the record matches the stream at every point)."""
         turn = self._turn
         if turn is None or turn['generation'] != generation:
-            turn = self._turn = {'generation': generation, 'frames': [], 'bytes': 0}
+            if turn is not None:
+                self.retire_turn(turn['generation'])
+            turn = self._turn = {'generation': generation, 'frames': [], 'bytes': 0, 'spill': None, 'offset': 0}
         frames = turn['frames']
         payload = deepcopy(payload) if isinstance(payload, dict) else {}
         last = frames[-1] if frames else None
         text = payload.get('text')
         if (event_type in ('message.delta', 'reasoning.delta') and last is not None and last['type'] == event_type
                 and isinstance(text, str) and isinstance(last['payload'].get('text'), str)):
-            # Consecutive deltas are one delta with their texts joined.
             last['payload'] = {**last['payload'], **payload, 'text': last['payload']['text'] + text}
             last['seq'] = self.sequence
+            last['size'] += len(text)
             turn['bytes'] += len(text)
         else:
-            if event_type in ('thinking.delta', 'tool.progress'):
-                # Each replaces the one before (a status line, a tool's progress): keep the newest.
-                key = payload.get('tool_id') if event_type == 'tool.progress' else None
-                for i in range(len(frames) - 1, -1, -1):
-                    f = frames[i]
-                    if f['type'] == event_type and (event_type == 'thinking.delta' or f['payload'].get('tool_id') == key):
-                        turn['bytes'] -= f['size']
-                        del frames[i]
-                        break
             size = len(repr(payload))
             frames.append({**self.execution, 'type': event_type, 'session_id': self._public_id, 'payload': payload,
                            'replay_epoch': self.epoch, 'seq': self.sequence, 'size': size})
             turn['bytes'] += size
-        if turn['bytes'] > self.TURN_BYTES:
-            self._shorten(turn)
+        if len(frames) > 1 and (len(frames) > self.TURN_HOT_FRAMES
+                                or turn['bytes'] > min(self.TURN_BYTES, self.TURN_HOT_BYTES)):
+            self._spill(turn)
 
-    def _shorten(self, turn):
-        """Cut the oldest tool results to ``TURN_RESULT_KEEP`` characters until the turn fits; the newest
-        frame stays whole."""
-        for f in turn['frames'][:-1]:
-            if turn['bytes'] <= self.TURN_BYTES:
-                return
-            if f['type'] != 'tool.complete':
-                continue
-            for k, v in list(f['payload'].items()):
-                if isinstance(v, str) and len(v) > self.TURN_RESULT_KEEP:
-                    f['payload'][k] = v[:self.TURN_RESULT_KEEP] + '\n[... shortened]'
-            size = len(repr(f['payload']))
-            turn['bytes'] += size - f['size']
-            f['size'] = size
+    @staticmethod
+    def _spill(turn):
+        frames = turn['frames']
+        if time.monotonic() < turn.get('retry_at', 0):
+            return
+        try:
+            if turn['spill'] is None:
+                turn['spill'] = tempfile.TemporaryFile(buffering=0)
+            spill = turn['spill']
+            spill.seek(turn['offset'])
+            batch = json.dumps(frames[:-1], ensure_ascii=False, separators=(',', ':'))
+            data = (batch + '\n').encode('utf-8', 'surrogatepass')
+            if spill.write(data) != len(data):
+                raise OSError('short turn spill')
+            turn['offset'] += len(data)
+        except OSError:
+            turn['retry_at'] = time.monotonic() + 30
+            logging.getLogger(__name__).warning('Could not spill turn frames', exc_info=True)
+            return
+        turn['frames'] = [frames[-1]]
+        turn['bytes'] = frames[-1]['size']
 
-    def turn_for(self, generation):
-        """*generation*'s frames so far, as ``since`` returns frames, or [] (caller holds ``lock``)."""
+    @staticmethod
+    def _turn_frames(turn):
+        prefix, tail = turn
+        if prefix is not None:
+            with prefix:
+                for line in iter(prefix.readline, b''):
+                    yield from json.loads(line.decode('utf-8', 'surrogatepass'))
+        yield from tail
+
+    def freeze_turn(self, generation):
+        """Pin the append-only prefix and snapshot the mutable tail under the sequence lock."""
         turn = self._turn
         if turn is None or turn['generation'] != generation:
+            return None
+        prefix = (mmap.mmap(turn['spill'].fileno(), turn['offset'], access=mmap.ACCESS_READ)
+                  if turn['offset'] else None)
+        tail = turn['frames'].copy()
+        tail[-1] = tail[-1].copy()
+        return prefix, tail
+
+    def turn_for(self, generation):
+        return self.project_turn(self.freeze_turn(generation))
+
+    def project_turn(self, turn):
+        if turn is None:
             return []
-        return [{k: v for k, v in f.items() if k != 'size'} for f in turn['frames']]
+        frames = {}
+        statuses = {}
+        results = deque()
+        total = 0
+        for i, frame in enumerate(self._turn_frames(turn)):
+            kind = frame['type']
+            if kind in ('thinking.delta', 'tool.progress'):
+                key = (kind, frame['payload'].get('tool_id') if kind == 'tool.progress' else None)
+                if key in statuses:
+                    total -= frames.pop(statuses[key])['size']
+                statuses[key] = i
+            frames[i] = frame
+            total += frame['size']
+            while total > self.TURN_BYTES and results:
+                index = results.popleft()
+                old = frames[index]
+                payload = {k: v[:self.TURN_RESULT_KEEP] + '\n[... shortened]'
+                           if isinstance(v, str) and len(v) > self.TURN_RESULT_KEEP else v
+                           for k, v in old['payload'].items()}
+                size = len(repr(payload))
+                total += size - old['size']
+                frames[index] = {**old, 'payload': payload, 'size': size}
+            if kind == 'tool.complete':
+                results.append(i)
+        return [{k: v for k, v in f.items() if k != 'size'} for f in frames.values()]
 
     def note_reply(self, generation, event_type, payload):
         """Record one execution frame's effect on the reply text (the caller holds ``lock`` across the
@@ -173,6 +222,8 @@ class SessionEvents:
 
     def retire_turn(self, generation):
         if self._turn is not None and self._turn['generation'] == generation:
+            if self._turn['spill'] is not None:
+                self._turn['spill'].close()
             self._turn = None
         if self._reply is not None and self._reply['generation'] == generation:
             self._reply = None

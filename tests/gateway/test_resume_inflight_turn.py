@@ -74,6 +74,16 @@ async def test_resume_mid_turn_shows_every_tool_call_and_the_whole_reply(tmp_pat
 
     # The replay ring holds almost nothing, as for a long turn: only the inflight turn can rebuild it.
     monkeypatch.setattr(event_replay, '_REPLAY_BUFFER_MAX', 4)
+    monkeypatch.setattr(SessionEvents, 'TURN_BYTES', 1024)
+    loop_thread = threading.get_ident()
+    readers = []
+    original = SessionEvents._turn_frames
+
+    def observe_read(turn):
+        readers.append(threading.get_ident())
+        yield from original(turn)
+
+    monkeypatch.setattr(SessionEvents, '_turn_frames', staticmethod(observe_read))
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     store = SessionStore(tmp_path / 'sessions', GatewayConfig())
     db = store.persistence
@@ -146,6 +156,7 @@ async def test_resume_mid_turn_shows_every_tool_call_and_the_whole_reply(tmp_pat
             text = ''.join(f['payload']['text'] for f in frames if f['type'] == 'message.delta')
             assert tools == want_tools, f'joined at {snap["last_sequence"]}: tools {tools[:3]}...'
             assert text == want_text, f'joined at {snap["last_sequence"]}: {len(text)} of {len(want_text)} chars'
+        assert readers and loop_thread not in readers
         stream = authority.sessions['chat'].event_stream
         with stream.lock:
             assert 'chat' not in authority.executing and not stream.execution
@@ -156,3 +167,19 @@ async def test_resume_mid_turn_shows_every_tool_call_and_the_whole_reply(tmp_pat
             await conn.close()
         await starter.close()
         store.close_all_db_handles()
+
+
+def test_many_small_tool_results_respect_turn_budget(monkeypatch):
+    events = SessionEvents()
+    monkeypatch.setattr(SessionEvents, 'TURN_BYTES', 128 * 1024)
+    try:
+        for i in range(128):
+            tool = {'tool_id': f't{i}', 'name': 'terminal'}
+            _publish(events, 1, 'tool.start', tool)
+            _publish(events, 1, 'tool.complete', {**tool, 'result': f'{i}:' + 'x' * 3072})
+        with events.lock:
+            assert events.turn_for(1)[-1]['payload']['result'].startswith('127:')
+            turn = events._turn
+            assert turn['bytes'] - turn['frames'][-1]['size'] <= events.TURN_BYTES
+    finally:
+        events.release()

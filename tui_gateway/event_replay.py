@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import threading
 import uuid
+import zlib
 from collections import OrderedDict, deque
 
 # Seq counters live in-process, so a restart resets them to 1 while clients hold high
@@ -62,7 +63,7 @@ def _events_cap() -> int:
     return _REPLAY_BUFFER_MAX if _replay_events_config is None else _replay_events_config
 
 _replay_lock = threading.Lock()
-# sid -> deque of (seq, frozen params JSON bytes without the server-owned seq, retained bytes).
+# sid -> deque of (seq, frozen params JSON, original byte charge). Shorter payloads are zlib-packed.
 # Bytes detach the replay ring from the live event object: later caller mutation cannot grow or
 # rewrite an already-accounted cache entry.
 _replay_buffers: OrderedDict[str, deque] = OrderedDict()
@@ -111,6 +112,10 @@ def _stamp_event(obj: dict) -> None:
     # be serialized before sequence assignment without retaining the mutable params dict.
     payload = _freeze_params(params)
     size = len(payload)
+    if 4096 <= size <= min(_REPLAY_BUFFER_BYTES_MAX, _REPLAY_PROCESS_BYTES_MAX):
+        packed = zlib.compress(payload, level=1)
+        if len(packed) < size:
+            payload = packed
     cap = _events_cap()  # outside the lock: the first call reads config.yaml
     with _replay_lock:
         global _replay_total_bytes
@@ -222,8 +227,9 @@ def events_since(sid: str, last_seen: int) -> list[dict]:
     """
     with _replay_lock:
         buf = _replay_buffers.get(sid or "")
-        snapshots = [(seq, payload) for seq, payload, _size in buf if seq > last_seen] if buf else []
-    return [_thaw_params(payload, seq) for seq, payload in snapshots]
+        snapshots = [entry for entry in buf if entry[0] > last_seen] if buf else []
+    return [_thaw_params(zlib.decompress(payload) if len(payload) < size else payload, seq)
+            for seq, payload, size in snapshots]
 
 
 def is_truncated(sid: str, last_seen: int) -> bool:
