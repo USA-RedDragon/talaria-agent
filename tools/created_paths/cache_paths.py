@@ -4,6 +4,7 @@ import functools
 import posixpath
 import re
 import shlex
+import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
 
@@ -94,19 +95,54 @@ def cache_roots(home: str, env: Mapping[str, str] | None = None, cwd: str = "") 
 
 def command_cache_roots(command: str, home: str, cwd: str = "") -> set[str]:
     """Resolve only literal shell assignments; never execute or expand arbitrary command text."""
+    return set(_plan_roots(_command_plan(command), home, cwd))
+
+
+@functools.lru_cache(maxsize=4096)
+def _plan_roots(plan: tuple, home: str, cwd: str = "") -> frozenset:
     roots: set[str] = set()
-    for cd, env in _command_plan(command):
+    for cd, env in plan:
         if cd is not None:
             cwd = _path(cd, home, cwd)
         else:
             roots.update(cache_roots(home, dict(env), cwd))
-    return roots
+    return frozenset(roots)
+
+
+class CommandPlans:
+    """Keep parsed assignments with a loaded ledger, not the HOME they resolved against."""
+
+    def __init__(self):
+        self._plans = {}
+        self._lock = threading.Lock()
+        self.hits = self.misses = 0
+
+    def __len__(self):
+        return len(self._plans)
+
+    def remember(self, command):
+        with self._lock:
+            plan = self._plans.get(command)
+            if plan is None:
+                self.misses += 1
+                plan = self._plans[command] = _command_plan(command)
+            else:
+                self.hits += 1
+            return plan
+
+    def roots(self, command, home):
+        return _plan_roots(self.remember(command), home)
+
+
+_CACHE_ASSIGNMENT = re.compile("(?:" + "|".join(_ENV_DIRS) + ")=")
 
 
 @functools.lru_cache(maxsize=1 << 15)
 def _command_plan(command: str) -> tuple:
     """The ``cd`` targets and cache assignments of ``command`` in order, read once per command text; empty when it
     assigns no cache folder."""
+    if "=" not in command or not _CACHE_ASSIGNMENT.search(command.replace("'", "").replace('"', "").replace("\\", "")):
+        return ()
     plan: list[tuple] = []
     assigns = False
     for words in split_words(command) or ():

@@ -42,6 +42,7 @@ import contextlib
 import contextvars
 import fcntl
 import functools
+import itertools
 import json
 import logging
 import math
@@ -64,7 +65,7 @@ from agent.phase_cpu import phase_function
 from tools.created_paths import cold_rows as cold, listing_cache, packed
 from tools.created_paths.base_store import decode_record, replace_base, sync_parent, unpack_covered
 from tools.created_paths.cache_paths import (
-    absolute_path, backend_cache_env, cache_roots, cached_trace as _cached_trace, command_cache_roots,
+    CommandPlans, absolute_path, backend_cache_env, cache_roots, cached_trace as _cached_trace, command_cache_roots,
     discover_caches, shell_batches,
 )
 from tools.created_paths.command_text import command_candidates, resolve, split_words
@@ -177,7 +178,8 @@ def _locked(path: Path):
 class _Index:
     """Lookups over one ledger version that a record extends in place instead of rebuilding."""
 
-    __slots__ = ("clear", "covered_by", "dirs", "index", "keys", "live", "pos", "refreshed", "sorted", "unique")
+    __slots__ = ("clear", "covered_by", "creators", "dirs", "foreign", "index", "keys", "live", "pos",
+                 "refreshed", "sorted", "unique")
 
     def __init__(self, data: dict):
         entries = data["entries"]
@@ -197,6 +199,41 @@ class _Index:
         for p in self.live:
             self.dirs.update(_ancestors(p))
         self.clear: dict = {}
+        self.creators: Optional[dict[str, set]] = None
+        self.foreign: Optional[tuple[object, set[str]]] = None
+
+    def _change_root(self, root, adding):
+        if self.foreign is not None:
+            path = cold.path_of(root)
+            if _valid_path(path):
+                if path.endswith("/"):
+                    self.foreign = None
+                else:
+                    self.foreign[1].add(path)
+        if self.creators is not None:
+            self._group(root, adding)
+
+    def _group(self, root, adding):
+        path = cold.path_of(root)
+        for raw in itertools.chain((root,), cold.children(root)):
+            if cold.exists(raw):
+                by = str((raw[2] if type(raw) is tuple else raw.get("by")) or "")
+                if adding:
+                    self.creators.setdefault(by, set()).add(path)
+                elif by in self.creators:
+                    self.creators[by].discard(path)
+                    if not self.creators[by]:
+                        del self.creators[by]
+
+    def lane_roots(self, entries, creators):
+        if self.creators is None:
+            self.creators = {}
+            for raw in cold.stored(entries):
+                self._group(raw, True)
+        paths = set()
+        for by in creators:
+            paths.update(self.creators.get(by, ()))
+        return [self.index[path] for path in sorted(paths, key=self.pos.__getitem__)]
 
     def under(self, p: str) -> list:
         """Every held absolute path that starts with ``p`` followed by a slash, in sorted order."""
@@ -241,6 +278,9 @@ class _Index:
         return []
 
     def _splice(self, entries: list, i: int, rows: list) -> None:
+        self._change_root(entries[i], False)
+        for row in rows:
+            self._change_root(row, True)
         old = entries[i].get("path")
         if self.pos.get(old) == self.keys[i]:
             del self.pos[old]
@@ -258,6 +298,7 @@ class _Index:
             self.pos[r.get("path")] = k
 
     def _append(self, entries: list, e: dict) -> None:
+        self._change_root(e, True)
         k = self.keys[-1] + 1.0 if self.keys else 0.0
         entries.append(e)
         self.keys.append(k)
@@ -456,6 +497,8 @@ class _Ledger:
     ix: Optional[_Index] = field(default=None, repr=False, compare=False)
     retire_memo: dict = field(default_factory=dict, repr=False, compare=False)
     lane_memo: dict = field(default_factory=dict, repr=False, compare=False)
+    index_lock: Any = field(default_factory=threading.Lock, repr=False, compare=False)
+    plans: CommandPlans = field(default_factory=CommandPlans, repr=False, compare=False)
     lane_rows: dict = field(default_factory=dict, repr=False, compare=False)
     live_by_creator: Optional[cold.LiveByCreator] = field(default=None, repr=False, compare=False)
     listing_rows: tuple = field(default=(), repr=False, compare=False)
@@ -467,6 +510,8 @@ class _Ledger:
     def inherit_lanes(self, prior: Optional[_Ledger], *, refreshed=False) -> _Ledger:
         if prior is not None:
             self.listing_aligned = prior.listing_aligned and (refreshed or self.data["entries"] is prior.data["entries"])
+            if self.ix is None or len(prior.plans) <= 2 * len(self.ix.index) + 4096:
+                self.plans = prior.plans
             self.listing_rows = prior.listing_rows
             self.listing_coverage = prior.listing_coverage
         if prior is not None and self.data["entries"] is prior.data["entries"]:
@@ -477,9 +522,40 @@ class _Ledger:
                 self.recorded_times = prior.recorded_times
             if self.data.get("tree") is prior.data.get("tree"):
                 self.lane_rows = prior.lane_rows
+        if prior is not None and self.data.get("tree") is prior.data.get("tree") and "children" in prior.__dict__:
+            self.children = prior.children
         return self
 
+    @functools.cached_property
+    def children(self):
+        children = {}
+        for child, parent in (self.data.get("tree") or {}).items():
+            if parent:
+                children.setdefault(parent, []).append(child)
+        return children
+
+    def lane_roots(self, me):
+        if not me or me == self.data.get("chat"):
+            return None
+        with self.index_lock:
+            ix = self.ix
+            if ix is None or not ix.unique:
+                return None
+            creators = set()
+            stack = [me]
+            while stack:
+                by = stack.pop()
+                if by not in creators:
+                    creators.add(by)
+                    stack.extend(self.children.get(by, ()))
+            return ix.lane_roots(self.data["entries"], creators)
+
     def live_lane(self, me: str, *, top: bool = False) -> Iterable:
+        roots = self.lane_roots(me)
+        if roots is not None:
+            mine = _ledger_lane_test(self, me)
+            rows = roots if top else cold.records(roots)
+            return (raw for raw in rows if cold.exists(raw) and mine({"by": raw[2]} if type(raw) is tuple else raw))
         with _LOADED_LOCK:
             rows = self.live_by_creator
             if rows is None:
@@ -487,14 +563,13 @@ class _Ledger:
         return rows.matching(_ledger_lane_test(self, me), top=top)
 
     def take_index(self) -> _Index:
-        with _LOADED_LOCK:
-            ix, self.ix = self.ix, None
+        ix = self.take_built_index()
         if ix is None and isinstance(self.data["entries"], _JournalRows):
             ix = self.data["entries"].take_index()
         return ix if ix is not None else _Index(self.data)
 
     def take_built_index(self) -> Optional[_Index]:
-        with _LOADED_LOCK:
+        with self.index_lock:
             ix, self.ix = self.ix, None
         return ix
 
@@ -1434,6 +1509,9 @@ def record(agent: Any, items: Iterable[dict], tool: str, command: str = "", sour
             index.update(fresh)
             covered_by = {k: v for k, v in ix.covered_by.items() if k not in uncovered}
             _write_base(key, data, _compact_entries(list(index.values()), covered_by), fd)
+            if source == "trace" and added and command:
+                empty = {"chat": key, "entries": [], "tree": {}, "names": {}}
+                ledger = _read_snapshot(key, _file(key), empty, functools.partial(_load_uncached, mounts=lambda: table))
         else:
             rows = {p: e for p, e in fresh.items() if ix.index.get(p, {}).get("exists", False)}
             if rescoped:
@@ -1452,7 +1530,9 @@ def record(agent: Any, items: Iterable[dict], tool: str, command: str = "", sour
                 op["put"] = put
             data["entries"] = cold.copy_entries(data["entries"])
             published = _apply(data, ix, op)
-            _append_op(key, fd, ledger, data, published, op)
+            ledger = _append_op(key, fd, ledger, data, published, op)
+        if source == "trace" and added and command:
+            ledger.plans.remember(added[0]["command"])
     return [fresh[e["path"]] for e in added]
 
 
@@ -1944,8 +2024,9 @@ def _retire_caches(agent: Any, data: dict, run: Optional[Run] = None, *, probe: 
         roots.update(found)
         seen["found"].update(found)
     frozen = frozenset(roots)
+    command_roots = ledger.plans.roots if ledger is not None else _command_roots
     retired = {(e["path"], e.get("time")) for e in (candidates if found else fresh)
-               if _cached_trace(e, frozen) or _cached_trace(e, _command_roots(e.get("command") or "", home))}
+               if _cached_trace(e, frozen) or _cached_trace(e, command_roots(e.get("command") or "", home))}
     if probe:
         seen["clean"].update((e["path"], e.get("time")) for e in fresh)
         seen["clean"].difference_update(retired)
@@ -1984,12 +2065,12 @@ def _lane_traces(ledger: _Ledger, me: str) -> Sequence:
     return rows
 
 
-def _retire_known(agent: Any, ledger: _Ledger) -> dict:
+def _retire_known(agent: Any, ledger: _Ledger, traces: dict) -> dict:
     """``_retire_caches`` with ``probe`` False on the loaded ledger: each trace row is checked against the known
     cache folders once, while they stay the same, and a ledger already checked for a lane is not checked again."""
     data = ledger.data
     me = creator_id(agent)
-    bys = frozenset(by for by, group in ledger.open_by["traces"].items() if in_lane(data, group[0], me))
+    bys = frozenset(by for by, group in traces.items() if in_lane(data, group[0], me))
     home = data.get("home") or ""
     if not bys or not absolute_path(home):
         return data
@@ -2001,14 +2082,14 @@ def _retire_known(agent: Any, ledger: _Ledger) -> dict:
         memo = _CACHED_ROWS.get(key)
         if memo is None or memo["sig"] != (home, roots) or len(memo["rows"]) > memo["limit"]:
             memo = _CACHED_ROWS[key] = {"sig": (home, roots), "rows": {}, "limit": 0}
-        memo["limit"] = 2 * sum(map(len, ledger.open_by["traces"].values())) + 4096
+        memo["limit"] = max(memo["limit"], 2 * len(data["entries"]) + 4096, 2 * sum(map(len, traces.values())) + 4096)
         lanes = ledger.retire_memo.setdefault((home, roots), {})
         hit = lanes.get(bys)
     if hit is None:
         verdicts = memo["rows"]
         found = set()
         for by in bys:
-            for e in ledger.open_by["traces"][by]:
+            for e in traces[by]:
                 row = (e.get("path"), e.get("time"), e.get("command") or "")
                 try:
                     cached = verdicts.get(row)
@@ -2016,7 +2097,7 @@ def _retire_known(agent: Any, ledger: _Ledger) -> dict:
                     continue
                 if cached is None:
                     cached = verdicts[row] = _valid_path(row[0]) and (
-                        _cached_trace(e, roots) or _cached_trace(e, _command_roots(row[2], home)))
+                        _cached_trace(e, roots) or _cached_trace(e, ledger.plans.roots(row[2], home)))
                 if cached:
                     found.add(row[:2])
         hit = lanes[bys] = frozenset(found)
@@ -2055,14 +2136,17 @@ def pending(agent: Any, data: Optional[dict] = None, *, run: Optional[Run] = Non
     if borrowed and not probe:
         ledger = _ledger(key)
         data = ledger.data
-        kept = _retire_known(agent, ledger)
+        roots = ledger.lane_roots(creator_id(agent))
+        opened = ledger.open_by if roots is None else cold.open_by(roots, _may_ask)
+        kept = _retire_known(agent, ledger, opened["traces"])
         if kept is data:
-            grouped = ledger.open_by["top"]
+            grouped = opened["top"]
     else:
         if borrowed:
             data = _ledger(key).data
         kept = _retire_caches(agent, data, run, probe=probe)
-    data, rows = kept, kept["entries"]
+    data = kept
+    rows = roots if grouped is not None and roots is not None else kept["entries"]
     me = creator_id(agent)
     session = str(getattr(agent, "session_id", "") or "")
     finished = set(data.get("finished") or [])
@@ -2249,7 +2333,7 @@ def decide(agent: Any, paths: list[str], action: str, reason: str) -> dict:
 
 def _matching_rows(ledger: _Ledger, wanted: set, directories: set) -> list:
     """Rows in ledger order at a wanted path or under a wanted folder."""
-    with _LOADED_LOCK:
+    with ledger.index_lock:
         ix = ledger.ix
         if ix is None:
             ix = ledger.ix = _Index(ledger.data)
@@ -2464,6 +2548,8 @@ class _Foreign:
         self.ino, self.offset = ino, offset
         self.listed: Optional[int] = None
         self.roots: dict[str, tuple] = {}
+        self.versions: dict[str, object] = {}
+        self.deferred: Optional[str] = None
         self.exact: dict[str, frozenset[str]] = {}
         self.stripped: dict[str, frozenset[str]] = {}
         self.above: dict[str, dict[str, int]] = {}
@@ -2504,7 +2590,34 @@ class _Foreign:
                 if not owners:
                     del self.above[path]
 
+    def refresh(self, chat, load_base):
+        path = _file(chat)
+        with _read_gate(path):
+            empty = {"chat": chat, "entries": [], "tree": {}, "names": {}}
+            ledger = _read_snapshot(chat, path, empty, load_base, roots_only=True)
+            ix = ledger.ix
+            if ix is not None and ix.foreign is not None and ix.foreign[0] is self.versions.get(chat):
+                exact = self.roots[chat][0]
+                dirty = ix.foreign[1]
+                live = {p for p in dirty if p in ix.pos and ix.index[p].get("exists", True)}
+                removed = (dirty - live) & exact
+                added = live - exact
+                self._apply(chat, removed, removed, -1)
+                self._apply(chat, added, added, 1)
+                exact.difference_update(removed)
+                exact.update(added)
+                dirty.clear()
+                return
+            roots = ledger.live_roots
+            self.put(chat, roots)
+            if ix is not None and ix.unique and roots[0] == roots[1]:
+                exact = set(roots[0])
+                self.roots[chat] = exact, exact
+                token = self.versions[chat] = object()
+                ix.foreign = token, set()
+
     def put(self, chat: str, roots: tuple) -> None:
+        self.versions.pop(chat, None)
         old = self.roots.get(chat)
         if old is roots or (old is not None and old[0] == roots[0]):
             return
@@ -2516,6 +2629,7 @@ class _Foreign:
         self._apply(chat, roots[0] - old[0], roots[1] - old[1], 1)
 
     def drop(self, chat: str) -> None:
+        self.versions.pop(chat, None)
         old = self.roots.pop(chat, None)
         if old is not None:
             self._apply(chat, old[0], old[1], -1)
@@ -2567,7 +2681,7 @@ def _settled_roots(chat: str, load_base: Optional[Callable] = None) -> tuple:
         return _read_snapshot(chat, path, empty, load_base, roots_only=True).live_roots
 
 
-def _foreign_index() -> _Foreign:
+def _foreign_index(exclude: Optional[str] = None) -> _Foreign:
     store = store_dir()
     changes = store / _CHANGES
     try:
@@ -2583,6 +2697,16 @@ def _foreign_index() -> _Foreign:
     if memo is None:
         memo = _FOREIGN[store] = _Foreign(ino, size)
     load_base = functools.partial(_load_uncached, mounts=functools.cache(_mount_table))
+    if memo.deferred is not None and memo.deferred != exclude:
+        memo.refresh(memo.deferred, load_base)
+        memo.deferred = None
+
+    def refresh(chat):
+        if chat == exclude:
+            memo.deferred = chat
+        else:
+            memo.refresh(chat, load_base)
+
     rotated = memo.ino != ino or size < memo.offset
     if rotated or memo.listed != listed:
         present = chats()
@@ -2590,7 +2714,7 @@ def _foreign_index() -> _Foreign:
             memo.drop(chat)
         for chat in present:
             if rotated or chat not in memo.roots:
-                memo.put(chat, _settled_roots(chat, load_base))
+                refresh(chat)
         memo.listed = listed
         if rotated:
             memo.ino, memo.offset = ino, size
@@ -2601,18 +2725,18 @@ def _foreign_index() -> _Foreign:
                 raw = f.read(size - memo.offset)
         except OSError:
             del _FOREIGN[store]
-            return _foreign_index()
+            return _foreign_index(exclude)
         end = raw.rfind(b"\n") + 1
         for chat in dict.fromkeys(raw[:end].decode("utf-8", "replace").split()):
-            memo.put(chat, _settled_roots(chat, load_base))
+            refresh(chat)
         memo.offset += end
     return memo
 
 
-def _other_chat_paths(key: str, paths: set[str]) -> set[str]:
+def _other_chat_paths(key: str, paths: set[str], *, editing: bool = False) -> set[str]:
     key = _file(key).name[:-len(".json")] if key else key
     with _FOREIGN_LOCK:
-        memo = _foreign_index()
+        memo = _foreign_index(key if editing else None)
         return {p for p in paths if memo.held(key, p)}
 
 
@@ -2710,7 +2834,7 @@ def delete(agent: Any, paths: list[str]) -> dict:
         held_rows = [o for _, o in pairs]
         planned, bulk = _bulk_plan(wanted, index, data, me, home, mine, edit.ledger.ix,
                                    (held_keys, held_rows, unindexed))
-        outside_chat = _other_chat_paths(key, bulk) if bulk else set()
+        outside_chat = _other_chat_paths(key, bulk, editing=True) if bulk else set()
         device_denial = _bulk_device_check(key) if bulk else None
         bulk_entries = {}
         for p in planned:
@@ -2921,7 +3045,7 @@ def user_mark(key: str, paths: list[str], *, kept: bool = False, deleted: bool =
     wanted = {posixpath.normpath(p) for p in paths if isinstance(p, str) and p}
     done: list[str] = []
     with _editing(key) as edit:
-        for e in list(_all_entries(edit.data)):
+        for e in _matching_rows(edit.ledger, wanted, set()):
             if e.get("path") in wanted and e.get("exists", True):
                 e = edit.row(e)
                 if kept:

@@ -1164,6 +1164,7 @@ tests/tools/test_interrupted_command_cwd.py
 tests/tools/test_leftovers_bulk_plan.py
 tests/tools/test_leftovers_manage.py
 tests/tools/test_leftovers_more_patterns.py
+tests/tools/test_leftovers_lane_edits.py
 tests/tools/test_leftovers_sparse_replay.py
 tests/tools/test_login_grant_post_hosts.py
 tests/tools/test_mcp_image_content.py
