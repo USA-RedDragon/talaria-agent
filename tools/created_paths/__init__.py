@@ -432,9 +432,7 @@ class _Index:
                 i, root = self.slot(rp), self.live.get(rp)
                 if i is None or root is None or entries[i] is not root or self.index.get(rp) is not root:
                     return False
-                covered = cold.copy_entries(root.get("covered", ()))
-                at = bisect.bisect_right([len(cold.path_of(c)) for c in cold.stored(covered)], len(p))
-                covered.insert(at, e)
+                covered = cold.cover(root.get("covered", ()), e)
                 grown = {**root, "covered": covered,
                          "size": max(int(root.get("size") or 0), int(e.get("size") or 0))}
                 entries[i] = self.live[rp] = self.index[rp] = grown
