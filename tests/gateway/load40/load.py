@@ -1,4 +1,5 @@
 import asyncio
+import tool_mix
 from collections import Counter
 from contextlib import AsyncExitStack
 import json
@@ -30,7 +31,13 @@ def log(*args):
     print(*args, file=sys.stderr, flush=True)
 
 
+MIX = "--tool-mix" in sys.argv
+
+
 def setup():
+    if MIX:
+        assert RESUME
+        tool_mix.prepare(HOME)
     assert socket.if_nameindex() == [(1, "lo")]
     first, last = map(int, os.environ["LOAD40_CPUS"].split("-"))
     assert os.sched_getaffinity(0) == set(range(first, last + 1))
@@ -57,6 +64,22 @@ def setup():
         json.dumps(
             {
                 "plugins": plugins,
+                **(
+                    {
+                        "tools": {
+                            "tool_search": {
+                                "eager": [
+                                    "process_manage",
+                                    "skill_view",
+                                    "delegate_task",
+                                    "leftovers",
+                                ]
+                            }
+                        }
+                    }
+                    if MIX
+                    else {}
+                ),
                 "model": {
                     "provider": "custom",
                     "default": "claude-sonnet-4-5",
@@ -70,6 +93,7 @@ def setup():
                 "delegation": {
                     "backend": "load40",
                     "max_concurrent_children": 40,
+                    **({"max_spawn_depth": 2} if MIX else {}),
                     "max_iterations": 128,
                 },
             }
@@ -118,7 +142,8 @@ async def exercise(proc, desc):
                 "session.create",
                 request_id="load40",
                 source="gui",
-                toolsets=["terminal", "file", "todo", "code_execution", "delegation"],
+                toolsets=["terminal", "file", "todo", "code_execution", "delegation"]
+                + (["skills"] if MIX else []),
             )
         )["session_id"]
         if BIG:
@@ -317,6 +342,8 @@ def call(lane, turn):
                 },
             )
         )
+    if MIX:
+        return tool_mix.calls(lane, turn)[0]
     seq = 0 if CHECKPOINT else (lane + turn) % 6
     prefix = f"cd {WORK}/dir-{turn % 2} && " if CHECKPOINT else ""
     path = str(WORK / f"row-{lane}-{turn}")
@@ -418,7 +445,11 @@ async def model(request):
             else:
                 assert kind == ("claude" if lane % 2 else "codex"), (lane, kind)
             if RESUME:
-                assert 420_000 <= len(raw) <= 570_000, (lane, turn, len(raw))
+                assert 420_000 <= len(raw) <= (760_000 if MIX else 570_000), (
+                    lane,
+                    turn,
+                    len(raw),
+                )
                 assert f"load40-summary-{lane:02d}".encode() in raw
                 assert b"load40-prior-generation" not in raw
                 assert f"load40-tail-{lane:02d}".encode() in raw
@@ -431,6 +462,15 @@ async def model(request):
                     else f"call_codex_{lane}_{turn - 1}"
                 )
                 assert expected in str(last), (lane, turn, str(last)[:200])
+                if MIX:
+                    for idx, (tool, _) in enumerate(tool_mix.calls(lane, turn - 1)):
+                        key = f"{kind}_{lane}_{turn - 1}"
+                        uid = (
+                            ("toolu_" if kind == "claude" else "call_")
+                            + ("extra_" if idx else "")
+                            + key
+                        )
+                        assert uid in str(last), (lane, turn, uid)
                 accepted.append((CLOCK(), lane, turn - 1, call(lane, turn - 1)[0]))
             if len(turns) == LANES + 1 and not barrier.is_set():
                 if CHECKPOINT:
@@ -444,7 +484,15 @@ async def model(request):
         if LIVE and lane >= 0 and kind == "claude" and name:
             name = "mcp__hermes__" + name
             assert any(tool["name"] == name for tool in data["tools"]), name
-        packets = list(frames(kind, lane, turn, name, args))
+        extra = tool_mix.calls(lane, turn)[1:] if MIX and lane >= 0 else []
+        if kind == "claude":
+            extra = [("mcp__hermes__" + n, a) for n, a in extra]
+            for n, _ in extra:
+                assert any(tool["name"] == n for tool in data["tools"]), (
+                    n,
+                    [x["name"] for x in data["tools"]],
+                )
+        packets = list(frames(kind, lane, turn, name, args, extra))
         if lane >= 0:
             await barrier.wait()
             due = start + turn * PERIOD + 1 + lane * (PERIOD - 2) / 39
@@ -759,6 +807,17 @@ def verify(sid):
             continue
         lane, turn = map(int, uid.split("_")[-2:])
         assert lanes.setdefault(lane, child) == child
+        if MIX:
+            idx = int("_extra_" in uid)
+            expected, params = tool_mix.calls(lane, turn)[idx]
+            assert expected == name and (lane, turn, idx) not in seen, (
+                name,
+                expected,
+                uid,
+            )
+            seen.add((lane, turn, idx))
+            tool_mix.verify(lane, turn, name, params, json.loads(content), sid)
+            continue
         expected, params = call(lane, turn)
         assert expected == name and (lane, turn) not in seen
         seen.add((lane, turn))
@@ -787,9 +846,20 @@ def verify(sid):
         assert not db.execute(
             "SELECT 1 FROM sqlite_master WHERE name='sqlite_stat1'"
         ).fetchone()
+        if MIX:
+            actual = dict(
+                db.execute(
+                    "SELECT json_extract(record_json,'$.session_id'),json_extract(record_json,'$.cwd') FROM resumable_subagents WHERE state='running'"
+                )
+            )
+            for i, child in lanes.items():
+                assert actual[child] == str(
+                    WORK
+                    / f"dir-{tool_mix.directory(i, (WARM + DURATION) // PERIOD - 1)}"
+                ), (i, actual[child])
         latest = ((WARM + DURATION) // PERIOD - 1) % 2
         cwd = str(WORK / f"dir-{latest}")
-        assert (
+        assert MIX or (
             db.execute(
                 "SELECT count(*) FROM resumable_subagents WHERE state='running' AND json_extract(record_json, '$.cwd')=?",
                 (cwd,),
@@ -803,7 +873,14 @@ def verify(sid):
             == LANES * 512
         )
     assert len(set(lanes.values())) == LANES
-    assert seen == {
+    if MIX:
+        assert seen == {
+            (i, t, j)
+            for i in range(LANES)
+            for t in range((WARM + DURATION) // PERIOD)
+            for j in range(len(tool_mix.calls(i, t)))
+        }, len(seen)
+    assert MIX or seen == {
         (lane, t) for lane in range(LANES) for t in range((WARM + DURATION) // PERIOD)
     }, len(seen)
     if RESUME:
@@ -944,6 +1021,14 @@ async def workload(group, proc, viewers, sid, resume):
         result["history"] = json.loads(Path("/work/history.json").read_text())
     if PICKER:
         result["picker"] = "recent-ids" if RECENT else "deep"
+    if MIX:
+        result["tool_mix"] = True
+        result["dispatches"] = Counter(
+            n
+            for i in range(LANES)
+            for t in range(WARM // PERIOD, (WARM + DURATION) // PERIOD)
+            for n, _ in tool_mix.calls(i, t)
+        )
     result["checkpoint"] = CHECKPOINT
     result["child_history"] = RESUME
     result["coalesce"] = COALESCE

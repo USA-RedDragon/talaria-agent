@@ -22,7 +22,7 @@ def _arguments(args, rng):
     yield value[start:]
 
 
-def frames(kind, lane, turn, name, args):
+def frames(kind, lane, turn, name, args, extra=()):
     key = f"{kind}_{lane}_{turn}"
     # Preserve the original per-lane content and argument splits even when
     # the live mix moves an odd-numbered lane to the Responses protocol.
@@ -31,10 +31,11 @@ def frames(kind, lane, turn, name, args):
     thinking = _words(rng, 100)
     text = _words(rng, 120)
     arguments = list(_arguments(args, rng)) if name is not None else []
+    others = [(n, list(_arguments(a, rng))) for n, a in extra]
     if kind == "codex":
-        events = _codex(key, thinking, text, name, arguments)
+        events = _codex(key, thinking, text, name, arguments, others)
     elif kind == "claude":
-        events = _claude(key, thinking, text, name, arguments)
+        events = _claude(key, thinking, text, name, arguments, others)
     else:
         raise ValueError(f"Unknown stream kind: {kind}")
     for sequence, event in enumerate(events):
@@ -59,7 +60,7 @@ def codex_writes(packets):
     yield len(packets) - 1, b"".join(packets[boundary + 1 :])
 
 
-def _codex(key, thinking, text, name, arguments):
+def _codex(key, thinking, text, name, arguments, others):
     response = dict(
         id=f"resp_{key}",
         object="response",
@@ -108,17 +109,20 @@ def _codex(key, thinking, text, name, arguments):
     yield dict(type="response.output_item.done", output_index=1, item=message)
     output = [reasoning, message]
 
-    if name is not None:
+    for index, (name, arguments) in enumerate(
+        ([(name, arguments)] if name else []) + others, 2
+    ):
+        item_key = key if index == 2 else f"extra_{key}"
         call = dict(
             type="function_call",
-            id=f"fc_{key}",
-            call_id=f"call_{key}",
+            id=f"fc_{item_key}",
+            call_id=f"call_{item_key}",
             name=name,
             arguments="",
             status="in_progress",
         )
-        yield dict(type="response.output_item.added", output_index=2, item=call)
-        pos = dict(item_id=call["id"], output_index=2)
+        yield dict(type="response.output_item.added", output_index=index, item=call)
+        pos = dict(item_id=call["id"], output_index=index)
         for chunk in arguments:
             yield dict(
                 type="response.function_call_arguments.delta", delta=chunk, **pos
@@ -130,7 +134,7 @@ def _codex(key, thinking, text, name, arguments):
             name=name,
             **pos,
         )
-        yield dict(type="response.output_item.done", output_index=2, item=call)
+        yield dict(type="response.output_item.done", output_index=index, item=call)
         output.append(call)
 
     usage = dict(
@@ -144,7 +148,7 @@ def _codex(key, thinking, text, name, arguments):
     yield dict(type="response.completed", response=response)
 
 
-def _claude(key, thinking, text, name, arguments):
+def _claude(key, thinking, text, name, arguments, others):
     message = dict(
         type="message",
         id=f"msg_{key}",
@@ -169,13 +173,16 @@ def _claude(key, thinking, text, name, arguments):
             yield dict(type="content_block_delta", index=index, delta=signature)
         yield dict(type="content_block_stop", index=index)
 
-    if name is not None:
-        tool = dict(type="tool_use", id=f"toolu_{key}", name=name, input={})
-        yield dict(type="content_block_start", index=2, content_block=tool)
+    for index, (name, arguments) in enumerate(
+        ([(name, arguments)] if name else []) + others, 2
+    ):
+        item_key = key if index == 2 else f"extra_{key}"
+        tool = dict(type="tool_use", id=f"toolu_{item_key}", name=name, input={})
+        yield dict(type="content_block_start", index=index, content_block=tool)
         for chunk in arguments:
             delta = dict(type="input_json_delta", partial_json=chunk)
-            yield dict(type="content_block_delta", index=2, delta=delta)
-        yield dict(type="content_block_stop", index=2)
+            yield dict(type="content_block_delta", index=index, delta=delta)
+        yield dict(type="content_block_stop", index=index)
 
     reason = "tool_use" if name is not None else "end_turn"
     yield dict(
