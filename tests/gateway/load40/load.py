@@ -172,6 +172,7 @@ WARM = 15 if PILOT else 120
 DURATION = 30 if PILOT else 600
 turns = Counter()
 arrivals = []
+shapes = []
 sent = []
 accepted = []
 barrier = asyncio.Event()
@@ -246,6 +247,7 @@ async def model(request):
         if request.path.endswith("/api/show"):
             return web.Response(status=404)
         raw = await request.read()
+        wire = len(raw)
         if raw[:4] == bytes.fromhex("28b52ffd"):
             from compression import zstd
 
@@ -295,6 +297,30 @@ async def model(request):
                 await until(due - (len(packets) - 1 - i) * (0.009 if PILOT else 0.045))
                 await response.write(payload)
             sent.append((CLOCK(), lane, turn, kind, due))
+            result_bytes = 0
+            for msg in messages[-3:]:
+                if msg.get("type") == "function_call_output":
+                    result_bytes += len(str(msg.get("output", "")).encode())
+                elif isinstance(msg.get("content"), list):
+                    result_bytes += sum(
+                        len(str(piece.get("content", "")).encode())
+                        for piece in msg["content"]
+                        if piece.get("type") == "tool_result"
+                    )
+            shapes.append(
+                [
+                    time.time(),
+                    lane,
+                    turn,
+                    kind,
+                    len(raw),
+                    wire,
+                    len(messages),
+                    len(packets),
+                    result_bytes,
+                    call(lane, turn)[0],
+                ]
+            )
         else:
             for payload in packets:
                 await response.write(payload)
@@ -391,6 +417,7 @@ def phases():
         return None
     report = json.loads(path.read_text())
     return dict(
+        raw_window=report,
         generated=report["generated_at"],
         transcript=report.get("transcript", {}).get("window"),
         rpc={
@@ -588,6 +615,10 @@ async def workload(group, proc, viewers, sid, resume):
     if BIG:
         result["finished_children"] = 5000 if FINISHED else 0
         result["history"] = json.loads(Path("/work/history.json").read_text())
+    result["shapes"] = shapes
+    result["tool_closes"] = [
+        [t + time.time() - CLOCK(), name] for t, l, i, name in accepted
+    ]
     result["viewers"] = await asyncio.gather(*watchers)
     return result
 
