@@ -251,12 +251,19 @@ def finished_children(db, parent):
         )
         if n % 25 == 24:
             db.commit()
-    # A delivered completion may still have an unacknowledged inbox snapshot.
-    db.execute(
+    # Inbox snapshots outlive their jobs. Assign the four fleet-wide receipts
+    # to an inactive chat: a parent reminder would induce an extra model call.
+    db.executemany(
         """INSERT INTO delegation_result_inbox(parent_session_id, delegation_id, state, completed_at, result_json)
-             SELECT parent_session_id, delegation_id, state, completed_at, result_json FROM async_delegations
-             WHERE parent_session_id=? ORDER BY completed_at DESC LIMIT 4""",
-        (parent,),
+             VALUES ('chat-0',?,'completed',?,?)""",
+        [
+            (
+                f"old-inbox-{i}",
+                now - 500 + i,
+                json.dumps(dict(results=[dict(summary="Archived check.")])),
+            )
+            for i in range(4)
+        ],
     )
     assert db.execute("SELECT count(*) FROM delegation_result_inbox").fetchone()[0] == 4
     catalog(db)
