@@ -233,12 +233,14 @@ def _live_pins(record: dict[str, Any], *, memo: bool = True) -> list[str]:
     return sorted({*(record.get("pin_paths") or ()), *hit[1]})
 
 
-def _note_repo(baselines: dict[str, list[str]], start_main: Optional[str], cwd: Optional[str]) -> None:
+def _note_repo(baselines: dict[str, list[str]], start_main: Optional[str], cwd: Optional[str]) -> bool:
     """Record the baseline of the repository *cwd* is in when the child first enters it (the start repository's
     is ``worktrees_at_start``)."""
     trees = _worktrees_of(cwd)
     if trees and trees[0] != start_main and trees[0] not in baselines:  # the main worktree is always listed first
         baselines[trees[0]] = trees
+        return True
+    return False
 
 
 # ── run lifecycle ──────────────────────────────────────────────────────────
@@ -457,6 +459,7 @@ def _flush(durable: dict[str, Any]) -> bool:
         if pending is not None and not durable.get("stopped") and _write(durable.get("db"), pending):
             durable["pending"] = pending = None
             durable["saved_cwd"] = durable["cwd"]
+            durable["baselines_dirty"] = False
         return pending is None
 
 
@@ -484,7 +487,8 @@ def _child_cwd(run: Any) -> Optional[str]:
 def _refresh_workspace(run: Any, durable: dict[str, Any]) -> None:
     cwd = _child_cwd(run)
     if cwd and cwd != durable["cwd"]:
-        _note_repo(durable["baselines"], durable["start_main"], cwd)
+        if _note_repo(durable["baselines"], durable["start_main"], cwd):
+            durable["baselines_dirty"] = True
         durable["cwd"] = cwd
 
 
@@ -498,14 +502,17 @@ def checkpoint(run: Any) -> None:
             return
         _refresh_workspace(run, durable)
         cwd = durable["cwd"]
-        baselines = durable["baselines"]
-        if not _flush(durable) or not cwd or cwd == durable["saved_cwd"]:
+        if not _flush(durable) or not cwd:
+            return
+        baselines = durable["baselines"] if durable.get("baselines_dirty") else None
+        if cwd == durable["saved_cwd"] and baselines is None:
             return
 
         def _do(ledger):
             return ledger.checkpoint_subagent(subagent_id=run.subagent_id, cwd=cwd, repo_baselines=baselines)
         if _write(durable.get("db"), _do):
             durable["saved_cwd"] = cwd
+            durable["baselines_dirty"] = False
 
 
 def stop_cause_live(run: Any) -> Optional[str]:

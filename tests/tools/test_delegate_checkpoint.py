@@ -159,3 +159,45 @@ def test_heartbeat_cannot_overwrite_a_newer_tool_checkpoint(tmp_path, running, m
         first.result(timeout=5)
         second.result(timeout=5)
     assert store.coordination.get_subagent(subagent_id=run.subagent_id).document["cwd"] == str(new)
+
+
+def test_only_a_new_repository_serializes_baselines(tmp_path, running, monkeypatch):
+    store, run = running
+    repo = tmp_path / "repo"
+    nested = repo / "nested"
+    nested.mkdir(parents=True)
+    monkeypatch.setattr(resume, "_worktrees_of", lambda cwd: [str(repo)])
+    baselines = run.child._delegate_durable["baselines"]
+    dumps = json.dumps
+    encoded = []
+
+    def measure(value, *args, **kwargs):
+        text = dumps(value, *args, **kwargs)
+        if value is baselines:
+            encoded.append(len(text.encode()))
+        return text
+
+    monkeypatch.setattr(json, "dumps", measure)
+    for path in (repo, nested, repo):
+        record_session_cwd(run.child_task_id, str(path))
+        resume.checkpoint(run)
+        row = store.coordination.get_subagent(subagent_id=run.subagent_id)
+        assert row.document["cwd"] == str(path)
+        assert row.document["repo_baselines"] == {str(repo): [str(repo)]}
+    assert encoded == [len(dumps(baselines).encode())]
+
+
+def test_failed_repository_checkpoint_survives_a_return_to_the_saved_cwd(tmp_path, running, monkeypatch):
+    store, run = running
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    record_session_cwd(run.child_task_id, str(repo))
+    with monkeypatch.context() as patch:
+        patch.setattr(resume, "_worktrees_of", lambda cwd: [str(repo)])
+        patch.setattr(resume, "_write", lambda *args: None)
+        resume.checkpoint(run)
+    record_session_cwd(run.child_task_id, str(tmp_path))
+    resume.checkpoint(run)
+    row = store.coordination.get_subagent(subagent_id=run.subagent_id)
+    assert row.document["cwd"] == str(tmp_path)
+    assert row.document["repo_baselines"] == {str(repo): [str(repo)]}

@@ -207,11 +207,13 @@ class SubagentRecords:
         _refund(row)
         return AutoStart(written=False, cancelled=f"{AUTO_RESUME_CANCELLED}: {reason}")
 
-    def checkpoint_subagent(self, *, subagent_id: str, cwd: str, repo_baselines: Mapping[str, JsonValue], now: Optional[float] = None) -> bool:
+    def checkpoint_subagent(self, *, subagent_id: str, cwd: str, repo_baselines: Optional[Mapping[str, JsonValue]], now: Optional[float] = None) -> bool:
         row = self._row(subagent_id)
         if row is None or row["state"] != S.RUNNING:
             return False
-        row["document"].update(cwd=cwd, repo_baselines=_stored(repo_baselines))
+        row["document"]["cwd"] = cwd
+        if repo_baselines is not None:
+            row["document"]["repo_baselines"] = _stored(repo_baselines)
         row["updated_at"] = time.time() if now is None else now
         return True
 

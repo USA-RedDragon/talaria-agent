@@ -360,13 +360,16 @@ class SubagentLedgerVerbs:
             return AutoStart(written=False, cancelled=f"{AUTO_RESUME_CANCELLED}: {reason}")
         return self._subagent_write(_do, AutoStart(written=False, cancelled=None))
 
-    def checkpoint_subagent(self, *, subagent_id: str, cwd: str, repo_baselines: Mapping[str, JsonValue],
+    def checkpoint_subagent(self, *, subagent_id: str, cwd: str, repo_baselines: Optional[Mapping[str, JsonValue]],
                             now: Optional[float] = None) -> bool:
         at = _at(now)
+        extra = "" if repo_baselines is None else ", '$.repo_baselines', json(?)"
+        values = () if repo_baselines is None else (json.dumps(repo_baselines),)
+
         def _do(conn):
-            return conn.execute("UPDATE resumable_subagents SET record_json=json_set(record_json, '$.cwd', ?, "
-                                "'$.repo_baselines', json(?)), updated_at=? WHERE subagent_id=? AND state='running'",
-                                (cwd, json.dumps(repo_baselines), at, subagent_id)).rowcount == 1
+            return conn.execute(f"UPDATE resumable_subagents SET record_json=json_set(record_json, '$.cwd', ?{extra}), "
+                                "updated_at=? WHERE subagent_id=? AND state='running'",
+                                (cwd, *values, at, subagent_id)).rowcount == 1
         return bool(self._subagent_write(_do, False))
 
     def mark_subagents_gateway_shutdown(self, *, owner_pid: int, owner_started_at: Optional[int] = None) -> int:

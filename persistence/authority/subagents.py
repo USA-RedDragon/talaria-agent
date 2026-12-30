@@ -248,8 +248,8 @@ class SubagentLedger(Protocol):
         """An automatic run's start record, in one write that first gives the parent its last word: the row ``claimed`` by ``owner_pid`` with ``auto_claim`` set and its parent not superseded proceeds to :meth:`put_subagent`'s compare-and-swap; superseded, it is noted ``superseded`` (debt cleared, claim dropped) and its attempt refunded; a ``stopped`` or ``superseded`` row has its attempt refunded; the cancel reason is ``"<AUTO_RESUME_CANCELLED>: <note>"`` (the row's ``auto_note``, else ``its parent stopped it``); any other row answers ``"<AUTO_RESUME_CANCELLED>: the record moved (<state or gone>)"`` with nothing written. A refund is ``auto_attempts`` minus one (an unset count read as 1), never below 0."""
         ...
 
-    def checkpoint_subagent(self, *, subagent_id: str, cwd: str, repo_baselines: Mapping[str, JsonValue], now: Optional[float] = None) -> bool:
-        """A ``running`` row's document takes ``cwd`` and ``repo_baselines``, ``updated_at`` stamped; True when it changed."""
+    def checkpoint_subagent(self, *, subagent_id: str, cwd: str, repo_baselines: Optional[Mapping[str, JsonValue]], now: Optional[float] = None) -> bool:
+        """Stamp a ``running`` row with ``cwd`` and ``updated_at``; ``None`` retains its existing baselines."""
         ...
 
     def mark_subagents_gateway_shutdown(self, *, owner_pid: int, owner_started_at: Optional[int] = None) -> int:

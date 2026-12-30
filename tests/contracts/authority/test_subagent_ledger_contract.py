@@ -183,6 +183,9 @@ def test_checkpoint_moves_a_running_row_only(coord):
     assert (doc(coord, "run")["cwd"], doc(coord, "run")["repo_baselines"], coord.get_subagent(subagent_id="run").updated_at) == ("/b", {"/repo": ["/repo"]}, T0 + 5)
     assert coord.checkpoint_subagent(subagent_id="res", cwd="/b", repo_baselines={}, now=T0 + 5) is False
     assert doc(coord, "res")["cwd"] == "/a"
+    assert coord.checkpoint_subagent(subagent_id="run", cwd="/c", repo_baselines=None, now=T0 + 6)
+    assert doc(coord, "run")["cwd"] == "/c"
+    assert doc(coord, "run")["repo_baselines"] == {"/repo": ["/repo"]}
 
 
 def test_gateway_shutdown_marks_this_owners_running_rows(coord):

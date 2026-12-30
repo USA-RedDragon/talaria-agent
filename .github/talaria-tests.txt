@@ -279,6 +279,7 @@ tests/contracts/authority/test_admissions_contract.py
 tests/contracts/authority/test_handoff_settled_contract.py
 tests/contracts/authority/test_reference_admission_parity.py
 tests/contracts/authority/test_runtime_contract.py
+tests/contracts/authority/test_subagent_ledger_contract.py
 tests/contracts/conversation/test_delete_reads_contract.py
 tests/contracts/conversation/test_guarded_delete_contract.py
 tests/contracts/conversation/test_local_lineage_contract.py
