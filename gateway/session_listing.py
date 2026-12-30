@@ -314,7 +314,7 @@ def _stored_page(authority, actor, store, check, *, limit, include_hidden, works
         first = _BATCH
         if offset == 0:
             # Start where the asker's last page of this listing stopped: one ranking pass, not one per batch.
-            hint_key = (actor.profile_id, actor.subject, binding)
+            hint_key = (actor.profile_id, actor.subject, binding, limit)
             first = min(max(_BATCH, _walk_hints(authority).get(hint_key, 0)), _BATCH_MAX)
         candidates = _stored_candidates(authority, actor, store, offset, include_hidden, workspace, query, check,
                                         first_batch=first, walk=walk, rule=rule, drops=drops, own_profile=own_profile)

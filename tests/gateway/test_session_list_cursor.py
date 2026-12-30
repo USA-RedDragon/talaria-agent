@@ -1,6 +1,7 @@
 """``session.list``'s stored scope pages with ``cursor`` / ``next_cursor`` and filters by ``query`` (#141982)."""
 import base64
 import json
+import sqlite3
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
@@ -42,6 +43,26 @@ async def _stored(tmp_path, monkeypatch, rows, cwd=None):
     finally:
         await native.close()
         store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_deep_read_does_not_expand_the_next_sidebar_fetch(tmp_path, monkeypatch):
+    from gateway import rpc_latency
+
+    rows = [(f's{n:03}', None, True) for n in range(400)]
+    async with _stored(tmp_path, monkeypatch, rows) as listing:
+        with rpc_latency.observe('session.list'):
+            deep = (await listing(scope='stored', picker=True, limit=20000))['result']
+            assert rpc_latency.current_stages()['rows'] == len(deep['sessions']) == len(rows)
+        with sqlite3.connect(tmp_path / 'state.db') as writer:
+            assert writer.execute("UPDATE sessions SET title='Older' WHERE id='s000'").rowcount == 1
+        writer.close()
+        with rpc_latency.observe('session.list'):
+            page = (await listing(scope='stored', picker=True, limit=200))['result']
+            fetched = rpc_latency.current_stages()['rows']
+        assert page['sessions'] == deep['sessions'][:200]
+        assert page['next_cursor']
+        assert fetched == 200
 
 
 async def _follow(listing, **params):
