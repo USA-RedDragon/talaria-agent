@@ -870,6 +870,9 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         self._before_execute()
 
         exec_command, sudo_stdin = self._prepare_command(command)
+        if rewrite_compound_background and exec_command is command and type(command) is not str:
+            from tools.created_paths import _StatScript
+            rewrite_compound_background = type(command) is not _StatScript
         # Guard against the `A && B &` subshell-wait trap by default; callers
         # that already produce shell-safe wrappers (spawn_via_env) pass False.
         if rewrite_compound_background:

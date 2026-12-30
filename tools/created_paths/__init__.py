@@ -2235,13 +2235,19 @@ def refresh(agent: Any, run: Optional[Run], entries: list[dict]) -> list[dict]:
     return [_clone_json(fresh[e["path"]]) for e in entries if e["path"] in found and e["path"] in fresh]
 
 
+class _StatScript(str):
+    def __new__(cls, paths: Iterable[str]):
+        script = "for p in " + " ".join(map(_q, paths)) + "; do " + _STAT_ONE + "done; echo DONE"
+        return super().__new__(cls, script)
+
+
 class _StatPaths(tuple):
     def __new__(cls, paths: Iterable[str]):
         return super().__new__(cls, dict.fromkeys(p for p in paths if _valid_path(p)))
 
     @functools.cached_property
     def script(self) -> str:
-        return "for p in " + " ".join(map(_q, self)) + "; do " + _STAT_ONE + "done; echo DONE"
+        return _StatScript(self)
 
 
 def _settle_candidates(ledger: _Ledger, me: str, *, collect_traces: bool = False) -> _StatPaths:
