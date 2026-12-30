@@ -109,6 +109,28 @@ async def test_a_hinted_socket_learns_the_successor_and_stays_open_until_its_cli
 
 
 @pytest.mark.asyncio
+async def test_released_hub_socket_refuses_calls_while_waiting_for_successor(monkeypatch):
+    from tests.gateway.test_restart_socket_close_delay import _successor
+    _runner, s = await _kept(monkeypatch, query=b'native_dial=browser&successor_hint=1&retry_released=1')
+    successor, target, _asked = await _successor()
+    try:
+        for rid in (1, 'next'):
+            call = {'jsonrpc': '2.0', 'id': rid, 'method': 'session.list', 'params': {}}
+            await s.to_app.put({'type': 'websocket.receive', 'text': json.dumps(call)})
+            reply = await asyncio.wait_for(s.from_app.get(), 1)
+            assert json.loads(reply['text']) == {'jsonrpc': '2.0', 'id': rid, 'error': {
+                'code': 4001, 'message': 'runtime_draining', 'data': {'reason': 'runtime_draining', 'admitted': False}}}
+        assert not any(m['type'] == 'websocket.receive' for m in s.got)
+        s.api.forward_to(target, 10)
+        assert (await _hint(s))['params']['type'] == 'gateway.successor_ready'
+    finally:
+        s.api.end_kept_now()
+        s.api._close_gate().set()
+        await asyncio.wait_for(s.task, 3)
+        await successor.cleanup()
+
+
+@pytest.mark.asyncio
 async def test_a_request_on_a_hinted_socket_still_ends_it(monkeypatch):
     from tests.gateway.test_restart_socket_close_delay import _successor
     _runner, s = await _kept(monkeypatch)
@@ -116,9 +138,9 @@ async def test_a_request_on_a_hinted_socket_still_ends_it(monkeypatch):
     try:
         s.api.forward_to(target, 10)
         await _hint(s)
-        await s.to_app.put({"type": "websocket.receive", "text": '{"method": "prompt.submit"}'})
+        await s.to_app.put({"type": "websocket.receive", "text": '{"method": "prompt.submit", "id": 42}'})
         await asyncio.wait_for(s.ended.wait(), 2)
-        assert all(m.get("text") != '{"method": "prompt.submit"}' for m in s.got)  # sent again on the next gateway
+        assert all(m.get("text") != '{"method": "prompt.submit", "id": 42}' for m in s.got)  # sent again on the next gateway
         assert await asyncio.wait_for(s.from_app.get(), 2) == {"type": "websocket.close", "code": 1012}
     finally:
         await successor.cleanup()

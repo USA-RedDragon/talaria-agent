@@ -12,6 +12,7 @@ is parked (logged, left out of ``served_profiles``) instead of aborting every ot
 from __future__ import annotations
 
 import asyncio
+import time
 from contextlib import suppress
 import logging
 from pathlib import Path
@@ -204,6 +205,13 @@ async def initialize_gateway_runtime(runner):
     from gateway.session_approval_transport import resolver_for
     from tools.approval import set_session_transport_resolver
     set_session_transport_resolver(resolver_for(runner))  # a child's card for a chat with no turn running
+    from gateway.turn_carry import configured
+    takeover = getattr(runner, '_takeover_start', None)
+    if takeover is not None and configured(runner) and 'device' in (getattr(runner.config, 'restart_wait_plugin_sockets', None) or ()):
+        from gateway.run_runtime_listener import bind_gateway_runtime_api
+        runner._awaiting_authority = True
+        await bind_gateway_runtime_api(runner)
+        logger.info("Gateway takeover device bind=%.3fs", time.monotonic() - takeover)
     await _prewarm_profile_stores(runner, homes[1:])
     for index, (name, home) in enumerate(homes):
         try:

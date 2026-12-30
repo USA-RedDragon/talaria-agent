@@ -47,6 +47,51 @@ async def test_standby_takes_over_within_tens_of_milliseconds_of_the_release(hom
     assert worst < 0.1, worst
 
 
+@pytest.mark.asyncio
+async def test_device_successor_answers_before_authority_recovery(home, monkeypatch):
+    from gateway import run_api, run_runtime, run_runtime_listener
+    from gateway.config import GatewayConfig
+    from gateway.run import GatewayRunner
+    from tests.gateway.test_listener_start_hold import _api, _get, _upgrade
+
+    process_ownership.reserve([home])
+    runner = GatewayRunner(GatewayConfig(restart_turn_handoff=True, restart_turn_handoff_boundary=True,
+                                         restart_turn_handoff_per_turn=True, restart_wait_plugin_sockets=['device'],
+                                         listener_start_hold_seconds=0.05, restart_listener_hold_seconds=10))
+    started, recovered = [], []
+    build = run_runtime._build_profile_authority
+
+    async def bind(owner, **kwargs):
+        api, reached = _api(owner)
+        started.append(reached)
+        return SimpleNamespace(api=api, app=api.web_app, api_origin='http://localhost:9120')
+
+    async def blocked(owner, *args, **kwargs):
+        assert started, 'device standby queued behind session recovery'
+        api = owner.session_api.api
+        assert await _get(api) == 200
+        assert await _upgrade(api) == [{'type': 'websocket.accept'}]
+        assert await _get(api, '/api/sessions') == 503
+        assert owner.session_runtime_descriptor['state'] == 'starting'
+        return await build(owner, *args, **kwargs)
+
+    async def mailbox(owner, authority):
+        recovered.append(authority)
+
+    monkeypatch.setattr(run_api, 'start_gateway_api', bind)
+    monkeypatch.setattr(run_runtime, '_build_profile_authority', blocked)
+    monkeypatch.setattr(run_runtime, '_recover_profile_bot_mailbox', mailbox)
+    try:
+        runner._takeover_start = time.monotonic()
+        await run_runtime.initialize_gateway_runtime(runner)
+        await run_runtime_listener.start_gateway_runtime_api(runner)
+        assert started == [['/api/health', '/api/plugins/device/ws']]
+        assert recovered == [runner.session_authority]
+        assert runner.session_api.app.state.session_authority is runner.session_authority
+    finally:
+        runner.session_store.close_all_db_handles()
+
+
 @pytest.mark.parametrize("state, refused", [
     ({}, False),
     ({"_draining": True}, True),

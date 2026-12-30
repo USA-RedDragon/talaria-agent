@@ -698,11 +698,24 @@ def _start_carry_request(runner, scope) -> bool:
             and parse_qs(scope.get('query_string', b'').decode('latin-1')).get('socket') == [GATEWAY_SOCKET])
 
 
+async def _refuse_released_rpc(message, send) -> bool:
+    try:
+        request = json.loads(message.get('text') or message.get('bytes') or '')
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(request, dict) or not request.get('method') or type(request.get('id')) not in (str, int):
+        return False
+    reply = {'jsonrpc': '2.0', 'id': request['id'], 'error': {
+        'code': 4001, 'message': 'runtime_draining', 'data': {'reason': 'runtime_draining', 'admitted': False}}}
+    await send({'type': 'websocket.send', 'text': json.dumps(reply)})
+    return True
+
+
 class _StartupEnded(Exception):
     pass
 
 
-async def _hold_while_starting(runner, descriptor, *, successor=False) -> None:
+async def _hold_while_starting(runner, descriptor, *, successor=False, authority_only=False) -> None:
     """``gateway.listener_start_hold_seconds``: a request that reaches a starting gateway waits for
     READY, up to that bound, instead of the not-ready answer. A stop that begins meanwhile ends the
     wait at once."""
@@ -714,6 +727,7 @@ async def _hold_while_starting(runner, descriptor, *, successor=False) -> None:
     loop = asyncio.get_running_loop()
     deadline = loop.time() + hold
     while (descriptor['state'] == 'starting' and not getattr(runner, '_draining', False)
+           and (not authority_only or getattr(runner, '_awaiting_authority', False))
            and loop.time() < deadline):
         await asyncio.sleep(min(_START_HOLD_POLL_S, max(0.0, deadline - loop.time())))
 
@@ -927,7 +941,7 @@ class GatewayRuntimeAPI:
 
         async def receive_parked():
             nonlocal client_left
-            if not ending.is_set():
+            while not ending.is_set():
                 step = asyncio.ensure_future(receive())
                 end = asyncio.ensure_future(ending.wait())
                 try:
@@ -942,8 +956,9 @@ class GatewayRuntimeAPI:
                         client_left = True
                     if not kept.is_set() or message.get('type') == 'websocket.disconnect':
                         return message
-                    # A request on a kept socket goes to the next gateway: the session ends once it is ready (the
-                    # carried turns' frames reach the client until then).
+                    if (KEPT_HINT_KEY in scope and b'retry_released=1' in (scope.get('query_string') or b'').split(b'&')
+                            and await _refuse_released_rpc(message, send)):
+                        continue
                     scope[KEPT_ASKED_KEY].set()
                     await ending.wait()
                     return {'type': 'websocket.disconnect', 'code': 1012}
@@ -1082,6 +1097,10 @@ class GatewayRuntimeAPI:
                 # answers now, or the readiness probe fails and the pod leaves the Service meanwhile.
                 return await self.app(scope, receive, send)
             if _start_carry_request(self.runner, scope):
+                if scope.get('path') not in {'/api/plugins/device/info', '/api/plugins/device/ws'}:
+                    await _hold_while_starting(self.runner, descriptor, successor=True, authority_only=True)
+                    if getattr(self.runner, '_awaiting_authority', False) or self.runner._draining:
+                        return await self._hold_or_refuse(scope, receive, send)
                 if scope.get('path') != '/api/ws':
                     scope['hermes.gateway_socket_peer'] = scope.get('client')
                     return await self.app(scope, receive, send)

@@ -112,7 +112,22 @@ def _webapp_unavailable_reason(exc: BaseException, *, host: str, port: int, run_
 
 
 async def start_gateway_runtime_api(runner, *, address_wait: float = WEBAPP_ADDRESS_WAIT_SECONDS):
-    from gateway import run_api, run_runtime
+    from gateway import run_runtime
+    if getattr(runner, '_awaiting_authority', False):
+        if runner.session_api is None:
+            return
+        runner.session_api.app.state.session_authority = runner.session_authority
+        runner._awaiting_authority = False
+    else:
+        await bind_gateway_runtime_api(runner, address_wait=address_wait)
+        if runner.session_api is None:
+            return
+    for authority in run_runtime._authorities(runner):
+        await run_runtime._recover_profile_bot_mailbox(runner, authority)
+
+
+async def bind_gateway_runtime_api(runner, *, address_wait: float = WEBAPP_ADDRESS_WAIT_SECONDS):
+    from gateway import run_api
     from gateway.run_common import startup_should_abort
     from gateway.webapp_listener import (
         STARTING, bind_origin, browser_session_token, dial_origin, listener_plan,
@@ -167,5 +182,3 @@ async def start_gateway_runtime_api(runner, *, address_wait: float = WEBAPP_ADDR
             if own := bind_origin(host, port):  # a specific address: the one a browser opens
                 runner.webapp_status["address"] = own
     runner.session_runtime_descriptor['api_origin'] = runner.session_api.api_origin
-    for authority in run_runtime._authorities(runner):
-        await run_runtime._recover_profile_bot_mailbox(runner, authority)

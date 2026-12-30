@@ -1437,20 +1437,31 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
         # long ahead of it: one landing within the head start is in the runner's config; a slower one
         # (a clone, another installer's lock) leaves the ready platforms serving and starts when it lands.
         from gateway.run_platform_reconcile import recover_plugins_for_start, start_recovered_platforms
+        plugin_start = time.monotonic()
         _recovered, _plugin_recovery = await recover_plugins_for_start()
         if _recovered and config is None:
             resolved_config = _reload_config_keeping_multiplex_verdict(resolved_config)
 
         from gateway.run_runtime import initialize_gateway_runtime, pin_launch_store, unpin_launch_store
+        store_start = time.monotonic()
         _launch_store_pin = await asyncio.to_thread(pin_launch_store)
+        runner_start = time.monotonic()
         try:
             runner = GatewayRunner(resolved_config)
         finally:
             unpin_launch_store(_launch_store_pin)
+        runtime_start = time.monotonic()
+        if took_over_after_s is not None:
+            logger.info("Gateway takeover plugins=%.3fs store=%.3fs runner=%.3fs",
+                        store_start - plugin_start, runner_start - store_start, runtime_start - runner_start)
+            if not idle_exit:
+                runner._takeover_start = runtime_start
         await initialize_gateway_runtime(runner)
         # A restart stop's handover listener (gateway.restart_listener_handover) closes in the finally
         # below, once the profile is released.
         runner._listener_outlives_stop = True
+        if took_over_after_s is not None:
+            logger.info("Gateway takeover runtime including listener=%.3fs", time.monotonic() - runtime_start)
         # Multiplex: swap the launch-home file handlers for per-profile routers so each profile's records
         # land in its own logs/. Must run after the runner resolved (possibly None) config and setup_logging.
         # See #82936.
