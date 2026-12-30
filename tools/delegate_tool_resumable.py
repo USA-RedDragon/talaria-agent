@@ -361,6 +361,7 @@ def record_start(run: Any) -> None:
         child._delegate_auto_cancelled = "Not continued: its run record could not be written"
         return
     durable["pending"] = None if outcome else _do
+    durable["saved_cwd"] = cwd if outcome else None
     child._delegate_durable = durable
     if outcome and origin != "spawn":  # a continued lane runs again: its parent's items lose their ENDED mark
         from tools.todo_lane_ends import note_running, with_store
@@ -455,6 +456,7 @@ def _flush(durable: dict[str, Any]) -> bool:
         pending = durable.get("pending")
         if pending is not None and not durable.get("stopped") and _write(durable.get("db"), pending):
             durable["pending"] = pending = None
+            durable["saved_cwd"] = durable["cwd"]
         return pending is None
 
 
@@ -479,25 +481,31 @@ def _child_cwd(run: Any) -> Optional[str]:
     return os.path.realpath(cwd) if isinstance(cwd, str) and cwd else None
 
 
+def _refresh_workspace(run: Any, durable: dict[str, Any]) -> None:
+    cwd = _child_cwd(run)
+    if cwd and cwd != durable["cwd"]:
+        _note_repo(durable["baselines"], durable["start_main"], cwd)
+        durable["cwd"] = cwd
+
+
 def checkpoint(run: Any) -> None:
     """Heartbeat: persist the child's terminal cwd when it moved, so a hard kill still knows where it was."""
     durable = getattr(run.child, "_delegate_durable", None)
     if not isinstance(durable, dict) or not run.subagent_id:
         return
-    cwd = _child_cwd(run)
-    if not cwd or cwd == durable.get("cwd"):
-        _flush(durable)
-        return
-    durable["cwd"] = cwd
-    baselines = durable["baselines"]
-    _note_repo(baselines, durable["start_main"], cwd)
+    with durable["lock"]:
+        if durable.get("stopped"):
+            return
+        _refresh_workspace(run, durable)
+        cwd = durable["cwd"]
+        baselines = durable["baselines"]
+        if not _flush(durable) or not cwd or cwd == durable["saved_cwd"]:
+            return
 
-    if not _flush(durable):
-        return  # the full start record goes first; this cwd rides on its next retry or on the stop record
-
-    def _do(ledger):
-        ledger.checkpoint_subagent(subagent_id=run.subagent_id, cwd=cwd, repo_baselines=baselines)
-    _write(durable.get("db"), _do)
+        def _do(ledger):
+            return ledger.checkpoint_subagent(subagent_id=run.subagent_id, cwd=cwd, repo_baselines=baselines)
+        if _write(durable.get("db"), _do):
+            durable["saved_cwd"] = cwd
 
 
 def stop_cause_live(run: Any) -> Optional[str]:
@@ -527,9 +535,10 @@ def stamp_entry(run: Any, entry: dict[str, Any]) -> None:
     durable = getattr(run.child, "_delegate_durable", None)
     if not run.subagent_id or not isinstance(durable, dict):
         return
-    durable["cwd"] = _child_cwd(run) or durable.get("cwd")  # before cleanup drops the child's cwd record
-    if not _flush(durable):
-        return  # no record to continue from: the entry must not offer a resume
+    with durable["lock"]:
+        _refresh_workspace(run, durable)
+        if not _flush(durable):
+            return
     state, mode, next_at = classify(entry, stop_cause_live(run))
     if state == "resumable":
         entry["resume_mode"] = mode
@@ -553,7 +562,6 @@ def record_stop(run: Any, entry: Optional[dict[str, Any]]) -> None:
     if not isinstance(durable, dict) or not sid:
         return
     entry = entry or {"status": "unknown"}
-    cwd = durable.get("cwd") or _child_cwd(run)
     live_cause = stop_cause_live(run)
     # The segment it stopped in: with ``compression.in_place: false`` each rotation moved it to a new session.
     session_id = getattr(run.child, "session_id", None)
@@ -564,6 +572,7 @@ def record_stop(run: Any, entry: Optional[dict[str, Any]]) -> None:
             record = _as_record(stored) or {}
             if isinstance(session_id, str) and session_id:
                 record["session_id"] = session_id
+            record["repo_baselines"] = durable["baselines"]
             record["auto_promised"] = bool(durable.get("promised"))
             if durable.get("gave_up"):
                 record["auto_gave_up"] = record["auto_note"] = durable["gave_up"]
@@ -572,6 +581,7 @@ def record_stop(run: Any, entry: Optional[dict[str, Any]]) -> None:
         return None
 
     with durable["lock"]:
+        cwd = durable.get("cwd") or _child_cwd(run)
         flushed = _flush(durable)
         durable["stopped"] = True  # no start retry may run after the stop, landed or not
         if flushed:  # never a partial row (no goal, route or owners) the parent cannot claim

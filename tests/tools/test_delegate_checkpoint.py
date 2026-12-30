@@ -1,5 +1,7 @@
 import json
 import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -89,3 +91,71 @@ def test_outcome_update_invalidates_the_owner_without_scanning_other_children(ru
         conn.commit()
         large = steps()
         assert large <= small + 100, (small, large)
+
+
+def test_failed_checkpoint_retries_the_same_directory(tmp_path, running):
+    store, run = running
+    moved = tmp_path / "moved"
+    moved.mkdir()
+    record_session_cwd(run.child_task_id, str(moved))
+    with sqlite3.connect(raw_holder(store).db_path) as conn:
+        conn.execute("CREATE TRIGGER reject_checkpoint BEFORE UPDATE ON resumable_subagents "
+                     "BEGIN SELECT RAISE(ABORT, 'failed checkpoint'); END")
+        resume.checkpoint(run)
+        assert store.coordination.get_subagent(subagent_id=run.subagent_id).document["cwd"] == str(tmp_path)
+        conn.execute("DROP TRIGGER reject_checkpoint")
+    resume.checkpoint(run)
+    assert store.coordination.get_subagent(subagent_id=run.subagent_id).document["cwd"] == str(moved)
+
+
+def test_pending_start_includes_the_move_without_an_extra_update(tmp_path, running, monkeypatch):
+    store, run = running
+    holder = raw_holder(store)
+    run.subagent_id = "sa-pending"
+    with monkeypatch.context() as patch:
+        patch.setattr(resume, "_start_batched", lambda *args: None)
+        resume.record_start(run)
+    moved = tmp_path / "moved"
+    moved.mkdir()
+    record_session_cwd(run.child_task_id, str(moved))
+    before = holder._execute_write(lambda conn: conn.total_changes)
+    resume.checkpoint(run)
+    after = holder._execute_write(lambda conn: conn.total_changes)
+    assert store.coordination.get_subagent(subagent_id=run.subagent_id).document["cwd"] == str(moved)
+    assert after - before == 1
+
+
+def test_heartbeat_cannot_overwrite_a_newer_tool_checkpoint(tmp_path, running, monkeypatch):
+    store, run = running
+    old, new = tmp_path / "old", tmp_path / "new"
+    old.mkdir()
+    new.mkdir()
+    writing, release, started = threading.Event(), threading.Event(), threading.Event()
+    write = resume._write
+
+    def pause_first(*args):
+        if not writing.is_set():
+            writing.set()
+            assert release.wait(5)
+        return write(*args)
+
+    def complete():
+        started.set()
+        resume.checkpoint(run)
+
+    monkeypatch.setattr(resume, "_write", pause_first)
+    record_session_cwd(run.child_task_id, str(old))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(resume.checkpoint, run)
+        try:
+            assert writing.wait(5)
+            record_session_cwd(run.child_task_id, str(new))
+            second = pool.submit(complete)
+            assert started.wait(5)
+            with pytest.raises(TimeoutError):
+                second.result(timeout=0.2)
+        finally:
+            release.set()
+        first.result(timeout=5)
+        second.result(timeout=5)
+    assert store.coordination.get_subagent(subagent_id=run.subagent_id).document["cwd"] == str(new)

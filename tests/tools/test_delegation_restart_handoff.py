@@ -394,6 +394,46 @@ def test_child_resumes_its_stored_session_on_its_recorded_route(resume_seams):
     assert child._delegation_id == "deleg_call" and child._progress_identity_ref == {"delegation_id": "deleg_call"}
 
 
+def test_last_tool_checkpoint_survives_handover(tmp_path, resume_seams):
+    from tools import delegate_tool_resumable as resume
+    from tools.delegate_tool_child_run import _ChildRun
+    from tools.terminal_tool import clear_session_cwd, get_session_cwd, record_session_cwd
+
+    raw = _resume_unit()
+    spec = raw["handoff"]["children"]["1"]
+    sid = spec["subagent_id"]
+    latest = tmp_path / "latest"
+    latest.mkdir()
+    try:
+        with _session_db() as db:
+            _stored_child(db, cut=False)
+            parent = SimpleNamespace(_session_db=db, session_id=PARENT, _current_task_id=None)
+            child = SimpleNamespace(_subagent_id=sid, session_id=spec["session_id"], tool_progress_callback=None,
+                                    _delegate_resume=spec, _delegate_handoff_turn={"cwd": str(tmp_path)})
+            run = _ChildRun(child, parent, 1, spec["goal"], sid, None)
+            run.seed_workspace()
+            child._delegate_restart_handoff = True
+            record_session_cwd(sid, str(latest))
+            child.tool_progress_callback("tool.completed", "terminal")
+            spec.update(handoff._child_state(child))
+            assert db.coordination.get_subagent(subagent_id=sid).document["cwd"] == str(latest)
+            resume.record_stop(run, {"status": "interrupted"})
+        clear_session_cwd(sid)
+        unit = handoff._ResumedUnit(json.loads(json.dumps(raw)))
+        with _session_db() as db:
+            stored = db.coordination.get_subagent(subagent_id=sid)
+            assert stored.document["cwd"] == str(latest)
+            assert stored.stop_cause == "gateway_shutdown"
+            parent = handoff._ResumeParent(unit.spec["parent"], db)
+            rebuilt = unit._build(1, unit.spec["children"]["1"], parent, db)
+            assert rebuilt._delegate_handoff_turn["cwd"] == str(latest)
+            assert resume_seams["context"] == spec["context"]
+            _ChildRun(rebuilt, parent, 1, spec["goal"], sid, None).seed_workspace()
+            assert get_session_cwd(sid) == str(latest)
+    finally:
+        clear_session_cwd(sid)
+
+
 def test_resumed_child_is_built_with_the_whole_goal_and_context_it_was_given(resume_seams):
     goal = "first line\n" + "a long line of the goal " * 2000
     context = "context\n\n  indented " + "z" * 40000
