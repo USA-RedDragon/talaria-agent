@@ -6,6 +6,20 @@ if os.environ.pop("LOAD40_OBSERVE", None):
     import threading
     import time
 
+    if os.environ.get("LOAD40_LIVE_PROVIDERS"):
+        import socket
+
+        # Keep TLS verification, SNI, SDK routing and production HTTP clients.
+        # Redirect only the final dial: port 443 is privileged inside bwrap.
+        resolve = socket.getaddrinfo
+
+        def loopback(host, port, *args, **kwargs):
+            if host in ("chatgpt.com", "api.anthropic.com") and port == 443:
+                host, port = "127.0.0.1", 9443
+            return resolve(host, port, *args, **kwargs)
+
+        socket.getaddrinfo = loopback
+
     clock = time.monotonic
     trace = open("/work/trace", "w", buffering=1)
     started = None

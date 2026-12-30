@@ -8,6 +8,7 @@ import re
 import shutil
 import statistics
 import sqlite3
+import ssl
 import subprocess
 from streams import frames
 import socket
@@ -45,10 +46,15 @@ def setup():
     route.mkdir(parents=True)
     shutil.copyfile("/fixture/routes.py", route / "__init__.py")
     (route / "plugin.yaml").write_text('name: load40\nversion: "1.0"\n')
+    plugins = {"enabled": ["load40"]}
+    if LIVE:
+        plugins["entries"] = {
+            "claude-accounts": {"settings": {"accounts": [{"id": "fixture"}]}}
+        }
     (HOME / "config.yaml").write_text(
         json.dumps(
             {
-                "plugins": {"enabled": ["load40"]},
+                "plugins": plugins,
                 "model": {
                     "provider": "custom",
                     "default": "claude-sonnet-4-5",
@@ -171,6 +177,55 @@ def busy_sample():
     return sample
 
 
+async def serve_providers(server, env):
+    # The Codex zstd policy requires the exact HTTPS origin. Trust a disposable
+    # certificate inside this loopback-only namespace, never the host trust store.
+    cert = "/work/fixture.crt"
+    key = "/work/fixture.key"
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:P-256",
+            "-noenc",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=load40",
+            "-addext",
+            "subjectAltName=DNS:chatgpt.com,DNS:api.anthropic.com",
+            "-keyout",
+            key,
+            "-out",
+            cert,
+        ],
+        check=True,
+        timeout=10,
+    )
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    await web.TCPSite(server, "127.0.0.1", 9443, ssl_context=context).start()
+    # The pool keys warm native reuse by synthetic account identity and file stamp.
+    slot = Path("/work/accounts/fixture")
+    slot.mkdir(parents=True)
+    (slot / ".claude.json").write_text(
+        json.dumps(
+            {"oauthAccount": {"organizationUuid": "fixture", "accountUuid": "fixture"}}
+        )
+    )
+    (slot / ".credentials.json").write_text("{}")
+    env.update(
+        LOAD40_LIVE_PROVIDERS="1",
+        SSL_CERT_FILE=cert,
+        CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND="/fixture/claude",
+        CLAUDE_ACCOUNTS_ROOT="/work/accounts",
+    )
+
+
 async def main():
     env = setup()
     await asyncio.to_thread(
@@ -182,9 +237,13 @@ async def main():
     )
     app = web.Application(client_max_size=32 << 20)
     app.router.add_post("/{path:.*}", model)
-    server = web.AppRunner(app, handler_cancellation=True, shutdown_timeout=0.1)
+    server = web.AppRunner(
+        app, handler_cancellation=True, shutdown_timeout=0.1, auto_decompress=not LIVE
+    )
     await server.setup()
     await web.TCPSite(server, "127.0.0.1", 9111).start()
+    if LIVE:
+        await serve_providers(server, env)
     try:
         with daemon(Path("/app"), HOME, env, barrier=False) as (proc, desc):
             return await exercise(proc, desc)
@@ -202,6 +261,8 @@ async def main():
 
 
 LANES = 40
+LIVE = "--live-providers" in sys.argv
+assert not LIVE or "--plugins" in sys.argv
 CHECKPOINT = "--checkpoint" in sys.argv
 BIG = "--big-parent" in sys.argv
 FINISHED = "--finished" in sys.argv
@@ -306,6 +367,10 @@ async def model(request):
             from compression import zstd
 
             raw = zstd.decompress(raw)
+        elif LIVE and request.headers.get("Content-Encoding") == "gzip":
+            import gzip
+
+            raw = gzip.decompress(raw)
         data = json.loads(raw)
         kind = "codex" if request.path.endswith("/responses") else "claude"
         if not ("input" in data or "messages" in data):
@@ -325,13 +390,32 @@ async def model(request):
             assert b"Checked sample 55062" in raw
         turns[lane] += 1
         if lane >= 0:
-            assert kind == ("claude" if lane % 2 else "codex"), (lane, kind)
+            if LIVE:
+                assert request.secure and request.remote == "127.0.0.1", (
+                    lane,
+                    request.path,
+                )
+                if lane % 10 == 5:
+                    assert (
+                        request.host == "api.anthropic.com"
+                        and request.path == "/v1/messages"
+                    )
+                else:
+                    assert (
+                        request.host == "chatgpt.com"
+                        and request.path == "/backend-api/codex/responses"
+                    )
+                    assert request.headers["Content-Encoding"] == "zstd" and wire < len(
+                        raw
+                    )
+            else:
+                assert kind == ("claude" if lane % 2 else "codex"), (lane, kind)
             arrivals.append((CLOCK(), lane, turn, len(raw)))
             if turn:
                 last = messages[-4:]
                 expected = (
                     f"toolu_claude_{lane}_{turn - 1}"
-                    if lane % 2
+                    if kind == "claude"
                     else f"call_codex_{lane}_{turn - 1}"
                 )
                 assert expected in str(last), (lane, turn, str(last)[:200])
@@ -345,6 +429,9 @@ async def model(request):
         name, args = call(lane, turn)
         response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
         await response.prepare(request)
+        if LIVE and lane >= 0 and kind == "claude" and name:
+            name = "mcp__hermes__" + name
+            assert any(tool["name"] == name for tool in data["tools"]), name
         packets = list(frames(kind, lane, turn, name, args))
         if lane >= 0:
             await barrier.wait()
@@ -822,6 +909,15 @@ async def workload(group, proc, viewers, sid, resume):
     if PICKER:
         result["picker"] = "recent-ids" if RECENT else "deep"
     result["checkpoint"] = CHECKPOINT
+    result["live_providers"] = LIVE
+    if LIVE:
+        rounds = DURATION // PERIOD
+        assert result["models"] == {"codex": 36 * rounds, "claude": 4 * rounds}
+    if LIVE and (not PILOT or CHECKPOINT):
+        window = result["phase"]["raw_window"]["window"]
+        for provider in ("openai_codex", "claude_pool"):
+            for step in ("send", "receive"):
+                assert window[f"provider.{step}.{provider}"]["count"] > 0
     result["log_errors"] = {
         path.name: sum(
             bool(re.search(r"\b(?:ERROR|CRITICAL)\b|^Traceback ", line))

@@ -1,0 +1,82 @@
+#!/venv/bin/python
+"""Minimal stream-json peer for the real pool, DirectSDK and admission relay."""
+
+import json
+import os
+from pathlib import Path
+import sys
+from urllib.request import urlopen
+
+
+def emit(**record):
+    print(json.dumps(record), flush=True)
+
+
+def option(name):
+    return sys.argv[sys.argv.index(name) + 1]
+
+
+def generate(messages):
+    settings = json.loads(Path(option("--settings")).read_text())
+    body = json.loads(settings["env"]["CLAUDE_CODE_EXTRA_BODY"])
+    body.update(
+        model=option("--model"),
+        system=Path(option("--system-prompt-file")).read_text(),
+        messages=messages,
+        stream=True,
+    )
+    relay = os.environ["ANTHROPIC_BASE_URL"]
+    assert relay.startswith("http://127.0.0.1:")
+    with urlopen(
+        relay + "/v1/messages", json.dumps(body).encode(), timeout=150
+    ) as stream:
+        for line in stream:
+            if not line.startswith(b"data: "):
+                continue
+            event = json.loads(line[6:])
+            emit(type="stream_event", event=event)
+            if event["type"] == "message_start":
+                message = event["message"]
+            elif event["type"] == "content_block_start":
+                block = event["content_block"]
+                message["content"].append(block)
+                arguments = ""
+            elif event["type"] == "content_block_delta":
+                delta = event["delta"]
+                if "partial_json" in delta:
+                    arguments += delta["partial_json"]
+                else:
+                    field = delta["type"].removesuffix("_delta")
+                    block[field] += delta[field]
+            elif event["type"] == "content_block_stop" and arguments:
+                block["input"] = json.loads(arguments)
+            elif event["type"] == "message_delta":
+                message.update(event["delta"])
+                message["usage"].update(event["usage"])
+    messages.append(message)
+    emit(type="assistant", message=message)
+    emit(type="result", subtype="error_max_turns", num_turns=1, is_error=True)
+
+
+if sys.argv[1:3] == ["auth", "status"]:
+    emit(loggedIn=True, email="fixture@example.test", authMethod="claude.ai")
+    sys.exit()
+
+history = []
+for line in sys.stdin:
+    frame = json.loads(line)
+    if frame["type"] == "control_request":
+        emit(
+            type="control_response",
+            response=dict(
+                request_id=frame["request_id"],
+                subtype="success",
+                response=dict(rate_limits={"five_hour": {"utilization": 1}}),
+            ),
+        )
+        continue
+    history.append(frame["message"])
+    if frame.get("shouldQuery") is False:
+        emit(type="result", num_turns=0, is_error=False)
+    elif frame["type"] == "user":
+        generate(history)

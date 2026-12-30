@@ -1,3 +1,5 @@
+import os
+
 from agent.delegation_provider import DelegationProvider
 
 
@@ -5,6 +7,15 @@ class Routes(DelegationProvider):
     name = "load40"
 
     def route_task(self, task, config):
+        if os.environ.get("LOAD40_LIVE_PROVIDERS"):
+            if task["index"] % 10 == 5:
+                return dict(provider="claude-pool", model="claude-sonnet-4-6")
+            return dict(
+                provider="openai-codex",
+                model="gpt-5.4",
+                base_url="https://chatgpt.com/backend-api/codex",
+                api_key="local",
+            )
         if task["index"] % 2:
             return dict(
                 model="claude-sonnet-4-5",

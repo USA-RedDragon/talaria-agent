@@ -24,7 +24,10 @@ def _arguments(args, rng):
 
 def frames(kind, lane, turn, name, args):
     key = f"{kind}_{lane}_{turn}"
-    rng = Random(key)
+    # Preserve the original per-lane content and argument splits even when
+    # the live mix moves an odd-numbered lane to the Responses protocol.
+    seed_kind = ("claude" if lane % 2 else "codex") if lane >= 0 else kind
+    rng = Random(f"{seed_kind}_{lane}_{turn}")
     thinking = _words(rng, 100)
     text = _words(rng, 120)
     arguments = list(_arguments(args, rng)) if name is not None else []
