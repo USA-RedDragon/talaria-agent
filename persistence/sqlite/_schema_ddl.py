@@ -1063,6 +1063,8 @@ def _finished_roster_revision_sql() -> str:
     def add(name, operation, table, when, *dirty, layout=False, counter='finished_roster_revisions'):
         if layout:
             add(f'layout_{name}', operation, table, when, *dirty, counter='finished_roster_layout')
+        if table == 'resumable_subagents':
+            triggers.append(f"DROP TRIGGER IF EXISTS finished_roster_{name};\n")
         seeds = " UNION ".join(dirty)
         triggers.append(f"""CREATE TRIGGER IF NOT EXISTS finished_roster_{name}
 {operation} ON {table} WHEN {when}
@@ -1086,7 +1088,8 @@ END;
 """)
 
     def ledger(agent_id):
-        return f"""SELECT s.id FROM sessions s WHERE s.source = 'subagent' AND {subagent} = {agent_id}
+        return f"""SELECT s.id FROM sessions s INDEXED BY idx_finished_roster_subagent_id
+          WHERE s.source = 'subagent' AND {subagent} = {agent_id}
           UNION
           SELECT s.id FROM sessions s INDEXED BY idx_finished_roster_noncanonical_agent
           WHERE s.source = 'subagent' AND {noncanonical_agent('s.model_config')}
@@ -1158,8 +1161,11 @@ END;
             f"EXISTS ({trash_conflict()})", trash(f'({trash_conflict()})'))
     add('ledger_insert', 'AFTER INSERT', 'resumable_subagents', '1', ledger('new.subagent_id'))
     add('ledger_delete', 'AFTER DELETE', 'resumable_subagents', '1', ledger('old.subagent_id'))
+    without_workspace = changed(lambda row: f"json_remove({row}.record_json, '$.cwd', '$.repo_baselines')")
     add('ledger_update', 'AFTER UPDATE OF subagent_id, state, stop_cause, record_json', 'resumable_subagents',
-        columns('subagent_id', 'state', 'stop_cause', 'record_json'), ledger('old.subagent_id'), ledger('new.subagent_id'))
+        f"{columns('subagent_id', 'state', 'stop_cause')} OR (old.record_json IS NOT new.record_json AND "
+        f"CASE WHEN json_valid(old.record_json) AND json_valid(new.record_json) THEN {without_workspace} ELSE 1 END)",
+        ledger('old.subagent_id'), ledger('new.subagent_id'))
     add('message_replace_insert', 'BEFORE INSERT', 'messages', f"EXISTS ({message_conflict()})", message_conflict())
     add('message_replace_update', f'BEFORE UPDATE OF id, {rowid_columns}', 'messages',
         f"old.id IS NOT new.id AND EXISTS ({message_conflict()})", message_conflict())

@@ -1104,6 +1104,7 @@ tests/tools/test_delegate.py
 tests/tools/test_delegate_capability_inheritance.py
 tests/tools/test_delegate_capacity_interrupt.py
 tests/tools/test_delegate_capacity_queue.py
+tests/tools/test_delegate_checkpoint.py
 tests/tools/test_delegate_child_compression_cap.py
 tests/tools/test_delegate_child_provider_patience.py
 tests/tools/test_delegate_child_session_yolo.py
