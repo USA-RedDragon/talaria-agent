@@ -474,16 +474,41 @@ def _describe_search_path(holder: StoreHolder, query: str) -> str:
         return "unknown"
 
 
+def _session_scoped(filters: dict) -> bool:
+    return filters.get("session_ids") is not None or filters.get("compacted_in_session") is not None
+
+
+def _fts_from_sql(table: str, filters: dict) -> tuple[str, list]:
+    """Seek once per occupied 512-row window, not once per message in a long session."""
+    if not _session_scoped(filters):
+        return f"{table}\n            JOIN messages m ON m.id = {table}.rowid", []
+    compacted = filters.get("compacted_in_session")
+    sessions = [compacted] if compacted is not None else list(filters["session_ids"])
+    placeholders = ",".join("?" for _ in sessions) or "NULL"
+    return (f"(SELECT min(id) AS lo, max(id) AS hi FROM messages "
+            f"WHERE session_id IN ({placeholders}) GROUP BY id / 512) spans "
+            f"CROSS JOIN {table} ON {table}.rowid BETWEEN spans.lo AND spans.hi "
+            f"CROSS JOIN messages m ON m.id = {table}.rowid"), sessions
+
+
+def _scoped_order(table: str, order: str) -> str:
+    """Count highlighted spans in the best excerpt without BM25's corpus-wide phrase counts."""
+    spans = (f"length(snippet({table}, -1, '>', '', '', 40)) - "
+             f"length(snippet({table}, -1, '', '', '', 40))")
+    return order.replace("rank", f"{spans} DESC, m.id")
+
+
 def _fts_match_sql(table: str, match_query: str, order_by_sql: str, *, limit: int, offset: int,
                    **filters) -> tuple[str, list]:
     """MATCH query + params against one FTS5 index joined to messages/sessions."""
     where = [f"{table} MATCH ?"]
-    params: list = [match_query]
+    source, scope = _fts_from_sql(table, filters)
+    params: list = [*scope, match_query]
     _search_filter_clauses(where, params, **filters)
     params.extend([limit, offset])
     sql = _search_select_sql(
         f"snippet({table}, -1, '>>>', '<<<', '...', 40) AS snippet",
-        f"{table}\n            JOIN messages m ON m.id = {table}.rowid", where, order_by_sql, "LIMIT ? OFFSET ?",
+        source, where, order_by_sql, "LIMIT ? OFFSET ?",
     )
     return sql, params
 
@@ -557,6 +582,8 @@ def _fts_match_read(holder: StoreHolder, table: str, match_query: str, order_by_
     """One MATCH read whose corruption error is attributed inside ``_read_retrying_ioerr``'s callback,
     before the storage-health latch sees it (see ``_attribute_ranked_corruption``). A probe IOERR that
     outlasts the retry budget is published and raised here as the original, unattributed error."""
+    if _session_scoped(kwargs):
+        order_by_sql = _scoped_order(table, order_by_sql)
     sql, params = _fts_match_sql(table, match_query, order_by_sql, **kwargs)
 
     def read(conn: sqlite3.Connection) -> list[sqlite3.Row]:
@@ -691,10 +718,11 @@ def _search_messages_like_fallback(
         if (len(rows) == limit or time.monotonic() < until or budget.stopped() or not candidates
                 or not holder._fts_enabled or holder._fts_stale):
             return rows
+        source, scope = _fts_from_sql("messages_fts", filters)
         indexed = _search_select_sql(
-            _LIKE_SNIPPET_SQL, "messages_fts JOIN messages m ON m.id = messages_fts.rowid",
+            _LIKE_SNIPPET_SQL, source,
             ["messages_fts MATCH ?", *where], ordering, "LIMIT ? OFFSET ?")
-        hits = _read_matches(conn, indexed, [snippet_term, candidates, *args[1:]])
+        hits = _read_matches(conn, indexed, [snippet_term, *scope, candidates, *args[1:]])
         by_id = {row["id"]: row for row in (*rows, *hits)}
         return sorted(by_id.values(), key=lambda row: (row["timestamp"], row["id"]), reverse=order == "DESC")[:limit]
 
@@ -790,7 +818,7 @@ def _search_messages_impl(
 ) -> list[dict[str, Any]]:
     """FTS5 search across session messages (keywords, ``"phrases"``, AND/OR/NOT, ``prefix*``).
     Returns snippet + session metadata + 1-message context per hit; ``fields`` selects a
-    projection. ``sort``: None = BM25 rank; "newest"/"oldest" = timestamp then rank (the
+    projection. Rank by excerpt hits in scoped searches, otherwise BM25. "newest"/"oldest" sort by timestamp then rank (the
     CJK LIKE fallback ignores it). Rewound rows (``active=0, compacted=0``) are excluded
     by default; compaction-archived rows ARE included; ``include_inactive`` = every row.
     ``after_ts``/``before_ts`` bound ``sessions.started_at`` on every route (FTS5, CJK,

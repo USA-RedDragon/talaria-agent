@@ -168,6 +168,67 @@ def test_tool_scan_expiry_keeps_verified_index_hits(db, monkeypatch, sort, expec
     assert res["partial"] and "tool" in res["note"]
 
 
+def test_scoped_full_search_work_is_independent_of_other_sessions(db, monkeypatch):
+    import tools.session_search_tool as tool
+
+    create_session(db, "target", source="local")
+    create_session(db, "noise", source="local")
+    first = append_message(db, "target", role="user", content="rare marble notebook")
+    raw_holder(db)._execute_write(lambda conn: conn.executemany(
+        "INSERT INTO messages(session_id, role, content, timestamp) "
+        "VALUES ('noise', 'assistant', 'marble marble marble notebook', ?)",
+        ((i,) for i in range(20_000))))
+    best = append_message(db, "target", role="assistant", content="marble marble marble notebook")
+    tool_hit = append_message(db, "target", role="tool", content="marble", tool_name="terminal")
+    raw_holder(db)._execute_write(lambda conn: conn.execute(
+        "UPDATE messages SET active = 0, compacted = 1 WHERE id = ?", (best,)))
+    polls = 0
+
+    def cancelled(thread_id):
+        nonlocal polls
+        polls += 1
+        return polls > 100
+
+    monkeypatch.setattr(tool, "is_thread_interrupted", cancelled)
+    for query, current, sort, expected in (
+        ("marble", "parent", None, [best, first]),
+        ("marble OR rare", "parent", None, [best, first]),
+        ("marble", "target", None, [best]),
+        ("arbl", "parent", "oldest", [first, best]),
+    ):
+        polls = 0
+        result = _search(db, query, session_id="target", current=current, sort=sort, detail="full")
+        assert not result.get("partial"), (query, current, polls)
+        assert [hit["match_message_id"] for hit in result["results"]] == expected
+        assert all(hit["detail"] == "full" for hit in result["results"])
+        assert 0 < polls <= 100
+
+    polls = 0
+    monkeypatch.setattr(tool, "_TOOL_SCAN_SECONDS", 0)
+    result = _search(db, "marble", session_id="target", role_filter="tool", detail="full")
+    assert result["partial"]
+    assert [hit["match_message_id"] for hit in result["results"]] == [tool_hit]
+    assert 0 < polls <= 100
+
+
+def test_long_session_with_interleaved_global_matches_finishes_before_deadline(db):
+    create_session(db, "long", source="local")
+    create_session(db, "noise", source="local")
+    raw_holder(db)._execute_write(lambda conn: conn.executemany(
+        "INSERT INTO messages(session_id, role, content, timestamp) VALUES (?, 'assistant', ?, ?)",
+        (("long", "unrelated", i) if i % 2 else ("noise", "marble", i) for i in range(60_000))))
+    from persistence.sqlite.conversation._store.search import _fts_match_sql
+    sql, params = _fts_match_sql("messages_fts", "marble", "ORDER BY m.id", limit=10, offset=0,
+                                 session_ids=["long"], role_filter=None, source_filter=None,
+                                 exclude_sources=None, include_inactive=False)
+    plan = raw_holder(db)._read_all("EXPLAIN QUERY PLAN " + sql, params)
+    assert any("VIRTUAL TABLE INDEX" in row[3] and ">" in row[3] and "<" in row[3] for row in plan)
+    match = append_message(db, "long", role="assistant", content="marble")
+    result = _search(db, "marble", session_id="long", detail="full")
+    assert not result.get("partial")
+    assert [hit["match_message_id"] for hit in result["results"]] == [match]
+
+
 def test_cancelled_search_stops_before_reading(db):
     from tools.interrupt import set_interrupt
 
