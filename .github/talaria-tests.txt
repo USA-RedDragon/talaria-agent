@@ -273,6 +273,7 @@ tests/agent/test_warning_presentation.py
 tests/agent/transports/test_codex_app_server_session.py
 tests/agent/transports/test_codex_transport.py
 tests/ci/test_assemble_review_comment.py
+tests/ci/test_gateway_image_extras.py
 tests/computer_use/test_cua_no_overlay.py
 tests/contracts/authority/test_admission_lifecycle_contract.py
 tests/contracts/authority/test_admission_reads_contract.py

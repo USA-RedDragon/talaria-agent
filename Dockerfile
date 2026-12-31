@@ -260,7 +260,7 @@ FROM runtime_base AS python_deps
 # git) and `[yc-bench]` (another git dep), neither of which belongs in
 # the published container.
 #
-# Provider packages (anthropic, bedrock, azure-identity) are included
+# Provider packages (anthropic, bedrock, azure-identity, firecrawl) are included
 # so Docker users can use these providers without requiring runtime
 # lazy-install access to PyPI (often blocked in containerized envs).
 #
@@ -308,7 +308,8 @@ RUN python3 -m pm.build_env --source /opt/hermes --python /usr/local/bin/python3
     --cache /opt/hermes/uv-cache \
     --out /opt/hermes/.venv --no-install-project --sealed --record-selection \
     --extra all --extra messaging --extra otlp --extra anthropic --extra bedrock \
-    --extra azure-identity --extra matrix --extra google-chat --extra fal --extra documents
+    --extra azure-identity --extra firecrawl --extra matrix --extra google-chat \
+    --extra fal --extra documents
 
 # Icons render on the runtime environment: Pillow and resvg-py are core
 # dependencies. A stage of its own so the frontend stage keeps building its
