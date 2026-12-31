@@ -2478,7 +2478,8 @@ def _pair_tool_calls_positionally(messages: list[dict[str, Any]]) -> list[dict[s
             tc, _variants = declared_calls[key]
             paired.append({
                 "role": "tool", "name": _ra().AIAgent._get_tool_call_name_static(tc),
-                "content": "[Result unavailable — see context summary above]",
+                "content": json.dumps({"success": False, "error": "Result unavailable: no matching tool result was recorded."}),
+                "_tool_error": True,
                 "tool_call_id": coalesce_tool_call_id(tc) or key,
             })
             stubs += 1

@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 SERVER_TOOLS = "server_tools"
 # The result of a call the provider never ran. Anthropic defers a search the model starts next to a client tool
 # call, and has been seen to drop it and search again in the next reply instead.
-NOT_RUN = json.dumps({"success": False, "error": "Not run"})
+NOT_RUN = json.dumps({"success": False, "error": "The provider returned no result"})
 
 
 def _events(delta: Any) -> list:
@@ -77,18 +77,22 @@ class ServerToolEvents:
         _call(getattr(self.agent, "tool_complete_callback", None), "Tool complete", call_id, record["name"],
               args, result)
 
+    def _unanswered(self, call_id: str, record: dict) -> None:
+        self._complete(call_id, record["name"], NOT_RUN, True)
+        self.records[call_id]["unanswered"] = True
+
     def take(self, *, client_tool_calls: bool = False) -> list[dict]:
         """This reply's records. A call of an earlier reply that this one did not answer never ran; one of this
         reply waits for the next reply only when this one ends in client tool calls."""
         for call_id, record in list(self.pending.items()):
-            self._complete(call_id, record["name"], NOT_RUN, True)
+            self._unanswered(call_id, record)
         waiting = {}
         for call_id, record in list(self.records.items()):
             if "result" not in record:
                 if client_tool_calls:
                     waiting[call_id] = record
                 else:
-                    self._complete(call_id, record["name"], NOT_RUN, True)
+                    self._unanswered(call_id, record)
         self.agent._server_tool_pending = waiting
         return list(self.records.values())
 
@@ -101,6 +105,54 @@ def attach(agent, msg: dict) -> dict:
         metadata = msg.get("display_metadata")
         msg["display_metadata"] = {**(metadata if isinstance(metadata, dict) else {}), SERVER_TOOLS: records}
     return msg
+
+
+def wire_failures(history: list, messages: list) -> list:
+    """Report expired server calls after the closing reply's client results, without editing signed replay."""
+    additions = {}
+    pending = {}
+    seen = set()
+    for index, row in enumerate(history):
+        if row.get("role") != "assistant":
+            continue
+        waiting = {}
+        for record in _records(row):
+            ident = record["id"]
+            if record.get("unanswered"):
+                pending.setdefault(ident, record)
+            elif "result" in record:
+                pending.pop(ident, None)
+            elif "args" in record:
+                waiting[ident] = record
+        if pending:
+            after = index + 1
+            while after < len(messages) and messages[after].get("role") == "tool":
+                after += 1
+            for ident, record in pending.items():
+                if ident not in seen:
+                    seen.add(ident)
+                    additions.setdefault(after, []).append(record)
+        pending = waiting
+    if not additions:
+        return messages
+    out = []
+    for index, message in enumerate(messages, 1):
+        out.append(message)
+        if index not in additions:
+            continue
+        calls, results = [], []
+        for record in additions[index]:
+            ident = "failure_" + record["id"]
+            name = record["name"]
+            function = {"name": name, "arguments": json.dumps(record.get("args") or {})}
+            calls.append({"type": "function", "id": ident, "function": function})
+            failure = {**json.loads(NOT_RUN), "server_tool_id": record["id"]}
+            if name == "web_search":
+                failure["hint"] = "Retry the search on its own, without other tools."
+            results.append({"role": "tool", "tool_call_id": ident, "content": json.dumps(failure), "_tool_error": True})
+        out.append({"role": "assistant", "content": "", "tool_calls": calls})
+        out.extend(results)
+    return out
 
 
 def display_rows(history: list) -> dict[int, list[dict]]:

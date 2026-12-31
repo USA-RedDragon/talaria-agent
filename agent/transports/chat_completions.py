@@ -425,6 +425,10 @@ def _sanitize_message(
         strip_keys.append("name")
     out_msg = {k: v for k, v in msg.items() if k not in strip_keys}
     remapped = False
+    if (native_reasoning_details_type == "claude-subscription-directsdk-experimental.native_assistant"
+            and msg.get("role") == "tool" and msg.get("_tool_error")):
+        out_msg["is_error"] = True
+        remapped = True
     if mistral_tool_ids and msg.get("role") == "tool":
         result_key = coalesce_tool_call_id({"id": msg.get("tool_call_id")})
         if result_key and (mapped := _mistral_tool_id(result_key)) != msg["tool_call_id"]:

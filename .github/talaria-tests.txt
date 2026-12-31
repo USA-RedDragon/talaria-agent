@@ -265,6 +265,7 @@ tests/agent/test_turn_lifecycle_events.py
 tests/agent/test_turn_recovery_autorecover.py
 tests/agent/test_turn_retry_state.py
 tests/agent/test_turn_usage_log_line.py
+tests/agent/test_unanswered_tool_results.py
 tests/agent/test_unicode_ascii_codec.py
 tests/agent/test_unset_reasoning_effort_default.py
 tests/agent/test_vault_backends.py

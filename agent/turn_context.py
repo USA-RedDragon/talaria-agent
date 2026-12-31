@@ -1583,6 +1583,9 @@ def build_api_messages(
         # and only chat-completions strips underscore keys. The token estimator drops
         # the same set, so it never prices bytes the provider never receives.
         _api_content = api_msg.pop("api_content", None)
+        metadata = msg.get("display_metadata")
+        if msg.get("role") == "tool" and isinstance(metadata, dict) and metadata.get("tool_error"):
+            api_msg["_tool_error"] = True
         for key in PERSISTENCE_ONLY_MESSAGE_FIELDS:
             api_msg.pop(key, None)
         # display_metadata just went; keep its replay price for the request estimate (popped after it).
@@ -1649,7 +1652,8 @@ def build_api_messages(
     from agent.image_replay import replay_for_agent
     from agent.todo_receipts import wire_receipts
     stage("receipts_images")
-    api_messages = wire_receipts(api_messages)
+    from agent.server_tool_events import wire_failures
+    api_messages = wire_failures(canonical_messages, wire_receipts(api_messages))
     replay_for_agent(agent, api_messages)
 
     # A provider-rejected Anthropic signature is suppressed outside canonical history and

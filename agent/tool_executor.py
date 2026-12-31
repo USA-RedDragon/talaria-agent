@@ -370,7 +370,9 @@ def _append_skipped_tool_results(
     for tc in tool_calls:
         name = _tc_name(tc)
         result = content.replace("{name}", name)
-        messages.append(make_tool_result_message(name, result, _pairing_tool_call_id(tc), effect_disposition="none"))
+        skipped = make_tool_result_message(name, result, _pairing_tool_call_id(tc), effect_disposition="none")
+        _set_display_metadata_key(skipped, "tool_error", True)
+        messages.append(skipped)
         if hook_error_type is not None:
             _ToolCallRef(name, {}, effective_task_id, (hook_id or _pairing_tool_call_id)(tc), []).emit_post(
                 agent, result,
@@ -1289,6 +1291,8 @@ def _commit_tool_result(
         seen_images = _collect_seen_images(function_result)
         if seen_images:
             _set_display_metadata_key(tool_message, SEEN_IMAGES, seen_images)
+    if is_error or blocked:
+        _set_display_metadata_key(tool_message, "tool_error", True)
     if not blocked and _tool_outcome_metadata_enabled():
         _set_display_metadata_key(tool_message, TOOL_OUTCOME,
                                   {"duration_ms": max(0, int(tool_duration * 1000)), "is_error": bool(is_error)})
@@ -1976,7 +1980,7 @@ def _publish_sequential_result(agent, messages: list, ref: _ToolCallRef, managed
     _is_error_result, _ = _detect_tool_failure(ref.name, function_result)
     committed = _commit_tool_result(
         agent, messages, ref, function_result,
-        budget=budget, tool_duration=tool_duration, is_error=_is_error_result, blocked=managed.blocked,
+        budget=budget, tool_duration=tool_duration, is_error=_execution_timed_out or _is_error_result, blocked=managed.blocked,
         effect_disposition="unknown" if _execution_timed_out else None, observed=True, data_use=managed.data_use,
         error_preview=lambda res: res[:200] if isinstance(res, str) and not agent.verbose_logging else res,
         success_log_chars=_result_len,
