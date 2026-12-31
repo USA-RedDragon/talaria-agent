@@ -52,3 +52,44 @@ def test_unreachable_raw_host_falls_back_to_the_api_and_is_tried_once(monkeypatc
     source = GitHubSource(auth)
     assert [source._fetch_file_bytes("o/r", f"s/{i}.md", ref="c" * 40) for i in range(3)] == [b"body"] * 3
     assert hosts == ["raw.githubusercontent.com"] + ["api.github.com"] * 3
+
+
+def test_unverified_github_paths_are_not_followed(monkeypatch):
+    source = GitHubSource(MagicMock(spec=GitHubAuth))
+    source._tree_cache["o/r"] = None
+    fetch = MagicMock(return_value=b"---\nname: demo\ndescription: example\n---\n")
+    monkeypatch.setattr(source, "_fetch_file_bytes", fetch)
+    assert source.fetch("o/r/s") is None
+    fetch.assert_not_called()
+
+
+def test_pinned_directory_flattens_document_link_using_git_blob(monkeypatch):
+    source = GitHubSource(MagicMock(spec=GitHubAuth))
+    source._tree_cache["o/r"] = ("main", [
+        {"path": "s/SKILL.md", "mode": "120000", "type": "blob", "sha": "a" * 40},
+        {"path": "s/GUIDE.md", "type": "blob"},
+        {"path": "s/.env.example", "type": "blob"},
+        {"path": "s/.git/config", "type": "blob"},
+    ])
+    source._tree_revisions["o/r"] = "b" * 40
+    doc = "---\nname: demo\ndescription: Example\n---\n"
+    monkeypatch.setattr(source, "_fetch_file_bytes", lambda repo, path, ref: {
+        "s/GUIDE.md": doc.encode(), "s/.env.example": b"port=1",
+    }.get(path))
+    get = MagicMock(return_value=httpx.Response(200, content=b"GUIDE.md"))
+    monkeypatch.setattr(source, "_github_get", get)
+    bundle = source.fetch("o/r/s")
+    assert bundle is not None
+    assert bundle.files == {"SKILL.md": doc, "GUIDE.md": doc.encode(), ".env.example": b"port=1"}
+    assert get.call_args.args[0].endswith("/git/blobs/" + "a" * 40)
+
+
+@pytest.mark.parametrize("folder", ["", "skills/", "examples/demo/"])
+def test_linked_document_discovery(folder):
+    source = GitHubSource(MagicMock(spec=GitHubAuth))
+    source._tree_cache["o/r"] = ("main", [
+        {"path": folder + "SKILL.md", "mode": "120000", "type": "blob", "sha": "a" * 40},
+        {"path": folder + "GUIDE.md", "type": "blob"},
+    ])
+    found = source._find_skill_in_repo_tree("o/r", "demo") or source._find_repo_root_skill("o/r")
+    assert found == "o/r/" + folder.rstrip("/")

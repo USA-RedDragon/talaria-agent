@@ -43,6 +43,30 @@ class TestSkillManageBatch(unittest.TestCase):
             op.setdefault("name", name)
         return json.loads(self.smt.skill_manage(action="", name="", operations=ops))
 
+    def test_batch_skips_junk_before_counting_writes(self):
+        result = self._call("probe", [
+            {"action": "create", "content": SK.format(n="probe")},
+            {"action": "write_file", "file_path": "references/.DS_Store", "file_content": "ignored"},
+            {"action": "write_file", "file_path": "README.md", "file_content": "read me"},
+        ])
+        self.assertTrue(result["success"], result)
+        self.assertEqual(result["operations_applied"], 2)
+        self.assertFalse(os.path.exists(os.path.join(self.home, "skills", "probe", "references/.DS_Store")))
+
+    def test_failed_batch_preserves_outside_symlink(self):
+        self.assertTrue(self._call("probe", [{"action": "create", "content": SK.format(n="probe")}])["success"])
+        link = os.path.join(self.home, "skills", "probe", "link")
+        outside = os.path.join(self.home, "outside")
+        os.mkdir(outside)
+        try:
+            os.symlink(outside, link, target_is_directory=True)
+        except OSError:
+            self.skipTest("Symlinks not supported")
+        result = self._call("probe", [{"action": "write_file", "file_path": "link/file", "file_content": "text"}])
+        self.assertFalse(result["success"])
+        self.assertTrue(os.path.islink(link))
+        self.assertEqual(os.listdir(outside), [])
+
     def test_create_plus_files_atomic(self):
         r = self._call("probe", [
             {"action": "create", "content": SK.format(n="probe")},
@@ -70,7 +94,7 @@ class TestSkillManageBatch(unittest.TestCase):
         self._call("probe", [{"action": "create", "content": SK.format(n="probe")}])
         r = self._call("probe", [
             {"action": "patch", "old_string": "Step 1.", "new_string": "Step ONE."},
-            {"action": "write_file", "file_path": "bad/nope.md", "file_content": "x"},
+            {"action": "write_file", "file_path": "../nope.md", "file_content": "x"},
         ])
         self.assertFalse(r["success"])
         self.assertEqual(r["failed_index"], 1)
@@ -202,7 +226,7 @@ class TestSkillManageBatch(unittest.TestCase):
                 {"name": "gamma", "action": "write_file",
                  "file_path": "references/a.md", "file_content": "a"},
                 {"name": "beta", "action": "write_file",
-                 "file_path": "bad/nope.md", "file_content": "x"},
+                 "file_path": "../nope.md", "file_content": "x"},
             ]))
         self.assertFalse(r["success"])
         self.assertEqual(r["failed_index"], 4)
@@ -225,7 +249,7 @@ class TestSkillManageBatch(unittest.TestCase):
         r = self._call("delta", [
             {"action": "create", "content": SK.format(n="delta")},
             {"action": "write_file", "file_path": "references/a.md", "file_content": "a"},
-            {"action": "write_file", "file_path": "bad/nope.md", "file_content": "x"},
+            {"action": "write_file", "file_path": "../nope.md", "file_content": "x"},
         ])
         self.assertFalse(r["success"])
         self.assertFalse(os.path.exists(delta))
@@ -257,7 +281,7 @@ class TestSkillManageBatch(unittest.TestCase):
                 {"action": "patch",
                  "old_string": "Step 1.", "new_string": "Step ONE."},
                 {"action": "write_file",
-                 "file_path": "bad/nope.md", "file_content": "x"},
+                 "file_path": "../nope.md", "file_content": "x"},
             ])
         self.assertFalse(r["success"], r)
         self.assertIn("ROLLBACK FAILED", r["error"])

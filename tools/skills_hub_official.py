@@ -1,11 +1,13 @@
 """Skills Hub official sources: repo-shipped optional skills and the centralized Hermes index."""
 
 import logging
+import os
 from pathlib import Path, PurePosixPath
 from typing import Dict, List, Optional, Tuple, Union
 
 from agent.skill_utils import is_excluded_skill_path
-from tools.skills_hub_github import GitHubAuth, GitHubSource, _skip_bundle_file, _tree_members
+from tools.skill_import import MAX_BYTES, MAX_FILES, ignored_path, resolve_links, validate_path
+from tools.skills_hub_github import GitHubAuth, GitHubSource
 from tools.skills_hub_models import (
     SkillBundle, SkillMeta, SkillSource, _hermes_tags, _matches_query, _memo_json, _parse_frontmatter, hub,
 )
@@ -29,6 +31,36 @@ def _clean_rel_parts(path: str) -> Optional[list[str]]:
 def _entry_provider(entry: dict) -> str:
     """Normalized ``extra.provider`` label of a raw index entry."""
     return str((entry.get("extra") or {}).get("provider", "")).lower()
+
+
+def _read_optional_folder(root: Path) -> dict[str, bytes]:
+    files, links = {}, {}
+    total = 0
+    pending = [root]
+    while pending:
+        for entry in pending.pop().iterdir():
+            rel = validate_path(entry.relative_to(root).as_posix())
+            if ignored_path(rel):
+                continue
+            if entry.is_symlink():
+                links[rel] = os.readlink(entry)
+            elif hasattr(entry, "is_junction") and entry.is_junction():
+                raise ValueError(f"Unexpected junction: {rel}")
+            elif entry.is_dir():
+                pending.append(entry)
+                continue
+            elif entry.is_file():
+                with entry.open("rb") as stream:
+                    data = stream.read(MAX_BYTES - total + 1)
+                total += len(data)
+                if total > MAX_BYTES:
+                    raise ValueError("Oversized skill folder")
+                files[rel] = data
+            else:
+                raise ValueError(f"Unexpected skill member: {rel}")
+            if len(files) + len(links) > MAX_FILES:
+                raise ValueError("Too many files in skill folder")
+    return resolve_links(files, links)
 
 
 class OptionalSkillSource(SkillSource):
@@ -115,23 +147,17 @@ class OptionalSkillSource(SkillSource):
             return self._fetch_from_live_repo(rel)
         rel_id = skill_dir.resolve().relative_to(optional_root).as_posix()
 
-        # Catalog stubs point at the real skill in an upstream-maintained repo
-        # (metadata.hermes.upstream); install pulls the live content from there.
         try:
-            skill_md = (skill_dir / "SKILL.md").read_text(encoding="utf-8-sig")
-        except (OSError, UnicodeDecodeError):
-            skill_md = None
-        upstream = None if skill_md is None else self._upstream_pointer_from_content(skill_md)
+            files = _read_optional_folder(skill_dir)
+        except (OSError, ValueError) as exc:
+            logger.warning("Rejected optional skill %s: %s", rel_id, exc)
+            return None
+        if "SKILL.md" not in files:
+            return None
+        upstream = self._upstream_pointer_from_content(files["SKILL.md"])
         if upstream is not None:
             return self._fetch_from_upstream(upstream, rel_id)
-        files: dict[str, str | bytes] = {}
-        for f in skill_dir.rglob("*"):
-            if f.is_file() and not _skip_bundle_file(f.relative_to(skill_dir).as_posix()):
-                try:
-                    files[str(f.relative_to(skill_dir))] = f.read_bytes()
-                except OSError:
-                    continue
-        return self._bundle(rel_id, files) if files else None
+        return self._bundle(rel_id, files)
 
     def inspect(self, identifier: str) -> Optional[SkillMeta]:
         skill_name = self._rel(identifier).rsplit("/", 1)[-1]
@@ -170,21 +196,18 @@ class OptionalSkillSource(SkillSource):
                 return None
             rel = matches[0]
 
-        # Download the FULL directory byte-exact (root-level install scripts, LICENSE, tests/).
-        # GitHubSource.fetch() would only pull SKILL.md + referenced support dirs.
         tree = github._get_repo_tree(self.OFFICIAL_REPO)
         if tree is None:
             return None
-        files: dict[str, str | bytes] = {}
-        for rel_file, item_path, regular in _tree_members(tree[1], f"{self.OPTIONAL_SKILLS_PREFIX}/{rel}/"):
-            if not regular or _skip_bundle_file(rel_file):
-                continue
-            content = github._fetch_file_bytes(self.OFFICIAL_REPO, item_path)
-            if content is None:
-                logger.warning("Live-repo optional skill fetch failed for %s", item_path)
-                return None
-            files[rel_file] = content
-        if "SKILL.md" not in files:
+        try:
+            files, complete = github._collect_tree_files(
+                self.OFFICIAL_REPO, f"{self.OPTIONAL_SKILLS_PREFIX}/{rel}", tree[1],
+                github._tree_revisions.get(self.OFFICIAL_REPO),
+            )
+        except ValueError as exc:
+            logger.warning("Rejected live optional skill %s: %s", rel, exc)
+            return None
+        if not complete or "SKILL.md" not in files:
             return None
         # Live-fetched catalog stubs redirect the same way local ones do.
         upstream = self._upstream_pointer_from_content(files["SKILL.md"])

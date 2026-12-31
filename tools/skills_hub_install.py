@@ -17,10 +17,11 @@ import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 from agent.skill_utils import is_excluded_skill_path
+from tools.skill_import import MAX_BYTES, MAX_FILES, ignored_path, resolve_links, validate_document, validate_path
 from tools.skills_guard import ScanResult, content_hash
 from tools.skills_hub_github import GitHubAuth
 from tools.skills_hub_models import (
-    SkillBundle, SkillSource, _normalize_lock_install_path, _validate_bundle_rel_path,
+    SkillBundle, SkillSource, _normalize_lock_install_path,
     _validate_install_parent_path, _validate_skill_name,
 )
 
@@ -66,7 +67,12 @@ def quarantine_bundle(bundle: SkillBundle) -> Path:
     ensure_hub_dirs()
     skill_name = _validate_skill_name(bundle.name)
     # Validate every path before touching disk so a bad member aborts cleanly.
-    validated_files = [(_validate_bundle_rel_path(rel_path), content) for rel_path, content in bundle.files.items()]
+    try:
+        files = {name: data for name, data in bundle.files.items() if not ignored_path(validate_path(name))}
+    except ValueError as exc:
+        raise ValueError(f"Unsafe bundle file path: {exc}") from exc
+    resolve_links({name: data if isinstance(data, bytes) else data.encode("utf-8") for name, data in files.items()}, {})
+    bundle.files = files
     quarantine_dir = _quarantine_dir()
     if _is_path_redirect(quarantine_dir):
         raise ValueError(f"Unsafe quarantine directory: {quarantine_dir}")
@@ -76,7 +82,7 @@ def quarantine_bundle(bundle: SkillBundle) -> Path:
     dest = staging / skill_name
     try:
         dest.mkdir()
-        for rel_path, file_content in validated_files:
+        for rel_path, file_content in files.items():
             file_dest = dest.joinpath(*rel_path.split("/"))
             file_dest.parent.mkdir(parents=True, exist_ok=True)
             if isinstance(file_content, bytes):
@@ -178,6 +184,28 @@ def _check_install_target(install_dir: Path) -> None:
                              f"Use a different --name or install into a subcategory.")
 
 
+def validate_staged_skill(quarantine_path: Path) -> dict:
+    if _is_path_redirect(quarantine_path):
+        raise ValueError("Quarantine folder must not be a symlink")
+    count = total = 0
+    for entry in quarantine_path.rglob("*"):
+        rel = validate_path(entry.relative_to(quarantine_path).as_posix())
+        if _is_path_redirect(entry):
+            raise ValueError(f"Installed skill contains symlinks, which is not allowed: {rel}")
+        if entry.is_dir():
+            continue
+        if not entry.is_file():
+            raise ValueError(f"Unexpected skill member: {rel}")
+        count += 1
+        total += entry.stat().st_size
+        if count > MAX_FILES or total > MAX_BYTES:
+            raise ValueError("Skill exceeds the file count or size limit")
+    try:
+        return validate_document((quarantine_path / "SKILL.md").read_bytes().decode("utf-8"))
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError("Skill requires a readable UTF-8 SKILL.md") from exc
+
+
 def install_from_quarantine(
     quarantine_path: Path, skill_name: str, category: str, bundle: SkillBundle, scan_result: ScanResult,
     scan_provenance: Optional[dict[str, Any]] = None,
@@ -195,31 +223,9 @@ def install_from_quarantine(
     # symlink-redirected target.
     install_dir = _resolve_lock_install_path(install_rel_path, safe_skill_name)
     _check_install_target(install_dir)
+    validate_staged_skill(quarantine_path)
     if install_dir.exists():
         shutil.rmtree(install_dir)
-
-    try:
-        skill_size = (quarantine_path / "SKILL.md").stat().st_size
-    except OSError:
-        skill_size = 0
-    if skill_size > 100_000:
-        logger.warning(
-            "Skill '%s' has a large SKILL.md (%s chars). "
-            "Large skills consume significant context when loaded. "
-            "Consider asking the author to split it into smaller files.",
-            safe_skill_name, f"{skill_size:,}",
-        )
-
-    # A symlink in the bundle would copy its target into skills/ and leak it
-    # to the agent on the next skill_view.
-    for entry in quarantine_path.rglob("*"):
-        if _is_path_redirect(entry):
-            try:
-                rel = entry.relative_to(quarantine_resolved)
-            except ValueError:
-                rel = entry
-            raise ValueError(f"Installed skill contains symlinks, which is not allowed: {rel}")
-
     install_dir.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(quarantine_path), str(install_dir))
     if quarantine_path.parent.resolve() != _quarantine_dir().resolve():

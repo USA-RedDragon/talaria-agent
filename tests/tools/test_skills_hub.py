@@ -628,7 +628,7 @@ class TestCheckForSkillUpdates:
         import tools.skills_hub as hub
         skills_dir = tmp_path / "skills"
         (skills_dir / "demo-skill").mkdir(parents=True)
-        monkeypatch.setattr(hub, "SKILLS_DIR", skills_dir)
+        monkeypatch.setitem(vars(hub), "SKILLS_DIR", skills_dir)
 
         lock = MagicMock()
         lock.list_installed.return_value = [{
@@ -664,7 +664,7 @@ class TestCheckForSkillUpdates:
         skills_dir.mkdir()
         if path_kind == "regular_file":
             (skills_dir / "demo-skill").write_text("not an installed directory")
-        monkeypatch.setattr(hub, "SKILLS_DIR", skills_dir)
+        monkeypatch.setitem(vars(hub), "SKILLS_DIR", skills_dir)
 
         lock = MagicMock()
         lock.list_installed.return_value = [{
@@ -711,7 +711,7 @@ class TestCheckForSkillUpdates:
         sha is reported ``up_to_date`` with zero file GETs; a moved tree pays the full fetch (#101454)."""
         import tools.skills_hub as hub
         (tmp_path / "skills" / "demo-skill").mkdir(parents=True)
-        monkeypatch.setattr(hub, "SKILLS_DIR", tmp_path / "skills")
+        monkeypatch.setitem(vars(hub), "SKILLS_DIR", tmp_path / "skills")
         lock = MagicMock()
         lock.list_installed.return_value = [{
             "name": "demo-skill", "source": "github", "identifier": "owner/repo/demo-skill",
@@ -1089,9 +1089,9 @@ class TestOptionalSkillSourceLiveRepoFallback:
         for rel_path, data in extra_files:
             entries.append({"type": "blob", "path": rel_path, "mode": "100644"})
             contents[rel_path] = data
-        fake = MagicMock()
-        fake._get_repo_tree.return_value = ("main", entries)
-        fake._fetch_file_bytes.side_effect = lambda repo, path: contents.get(path)
+        fake = GitHubSource(auth=MagicMock())
+        fake._get_repo_tree = lambda repo: ("main", entries)
+        fake._fetch_file_bytes = lambda repo, path, ref: contents.get(path)
         return fake
 
     def test_fetch_falls_back_to_live_repo_when_missing_locally(self, tmp_path):
@@ -1587,11 +1587,11 @@ class TestInstallPathSafety:
 
         q_dir = quarantine_root / "pending"
         q_dir.mkdir()
-        (q_dir / "SKILL.md").write_text("---\nname: research\n---\n")
+        (q_dir / "SKILL.md").write_text("---\nname: research\ndescription: test\n---\n")
 
         bundle = SkillBundle(
             name="research",
-            files={"SKILL.md": "---\nname: research\n---\n"},
+            files={"SKILL.md": "---\nname: research\ndescription: test\n---\n"},
             source="community",
             identifier="x",
             trust_level="community",
@@ -1637,13 +1637,13 @@ class TestInstallPathSafety:
 
         q_dir = quarantine_root / "pending"
         q_dir.mkdir()
-        (q_dir / "SKILL.md").write_text("---\nname: my-skill\n---\nnew")
+        (q_dir / "SKILL.md").write_text("---\nname: my-skill\ndescription: test\n---\nnew")
         (q_dir / "refs").mkdir()
         (q_dir / "refs" / "guide.md").write_text("new guide")
 
         bundle = SkillBundle(
             name="my-skill",
-            files={"SKILL.md": "---\nname: my-skill\n---\nnew"},
+            files={"SKILL.md": "---\nname: my-skill\ndescription: test\n---\nnew"},
             source="community",
             identifier="x",
             trust_level="community",
@@ -1663,7 +1663,7 @@ class TestInstallPathSafety:
 
         # The old directory was replaced by the new one.
         assert installed.exists()
-        assert (installed / "SKILL.md").read_text().strip() == "---\nname: my-skill\n---\nnew"
+        assert (installed / "SKILL.md").read_text().strip() == "---\nname: my-skill\ndescription: test\n---\nnew"
 
     def test_install_from_quarantine_allows_empty_category_dir(self, tmp_path):
         """Installing into an existing but empty category directory is allowed
@@ -1683,11 +1683,11 @@ class TestInstallPathSafety:
 
         q_dir = quarantine_root / "pending"
         q_dir.mkdir()
-        (q_dir / "SKILL.md").write_text("---\nname: research\n---\n")
+        (q_dir / "SKILL.md").write_text("---\nname: research\ndescription: test\n---\n")
 
         bundle = SkillBundle(
             name="research",
-            files={"SKILL.md": "---\nname: research\n---\n"},
+            files={"SKILL.md": "---\nname: research\ndescription: test\n---\n"},
             source="community",
             identifier="x",
             trust_level="community",
@@ -1846,7 +1846,7 @@ class TestInstallPathSafety:
         quarantine_root = skills_dir / ".hub" / "quarantine"
         q_dir = quarantine_root / "pending"
         q_dir.mkdir(parents=True)
-        skill_md = "---\nname: good-skill\n---\n\n# Good skill\n"
+        skill_md = "---\nname: good-skill\ndescription: test\n---\n\n# Good skill\n"
         (q_dir / "SKILL.md").write_text(skill_md, encoding="utf-8")
         bundle = SkillBundle(
             name="good-skill",
@@ -2114,12 +2114,13 @@ class TestGitHubSourceFetchMissingReferencedFile:
             "See [guide](references/guide.md) and `references/missing.md`.\n"
         )
         tree_entries = [
+            {"path": "skills/demo/SKILL.md", "type": "blob", "mode": "100644"},
             {"path": "skills/demo/references/guide.md", "type": "blob", "mode": "100644"},
         ]
         source = self._source()
-        with patch.object(source, "_fetch_file_content", return_value=md), \
-             patch.object(source, "_get_repo_tree", return_value=("main", tree_entries)), \
-             patch.object(source, "_fetch_file_bytes", return_value=b"# guide"):
+        with patch.object(source, "_get_repo_tree", return_value=("main", tree_entries)), \
+             patch.object(source, "_fetch_file_bytes", side_effect=lambda repo, path, ref: (
+                 md.encode() if path.endswith("SKILL.md") else b"# guide")):
             bundle = source.fetch("owner/repo/skills/demo")
 
         assert bundle is not None
@@ -2128,3 +2129,23 @@ class TestGitHubSourceFetchMissingReferencedFile:
         assert bundle.files["references/guide.md"] == b"# guide"
         # …and the missing one is warned about and skipped, not fatal.
         assert "references/missing.md" not in bundle.files
+
+
+@pytest.mark.parametrize("target", ["GUIDE.md", "../outside.md"])
+def test_optional_folder_links_and_loose_files(tmp_path, target):
+    src = OptionalSkillSource()
+    src._optional_dir = tmp_path
+    folder = tmp_path / "demo"
+    folder.mkdir()
+    doc = b"---\nname: demo\ndescription: test\n---\n"
+    (folder / "GUIDE.md").write_bytes(doc)
+    (folder / ".env.example").write_bytes(b"PORT=1")
+    (folder / ".git").mkdir()
+    (folder / ".git/config").write_bytes(b"ignored")
+    (tmp_path / "outside.md").write_bytes(doc)
+    (folder / "SKILL.md").symlink_to(target)
+    bundle = src.fetch("official/demo")
+    if target == "GUIDE.md":
+        assert bundle.files == {"SKILL.md": doc, "GUIDE.md": doc, ".env.example": b"PORT=1"}
+    else:
+        assert bundle is None

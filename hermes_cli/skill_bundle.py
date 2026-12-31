@@ -14,7 +14,6 @@ import io
 import json
 import re
 import shutil
-import stat
 import time
 import uuid
 import zipfile
@@ -27,13 +26,11 @@ from fastapi import HTTPException
 
 from hermes_cli import skill_view as sv
 from hermes_cli import skill_view_io as svio
+from tools.skill_import import ignored_path, resolve_links, unpack_zip, validate_document, validate_path
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
-MAX_FILES = 200
-MAX_UNPACKED_BYTES = 50 * 1024 * 1024
 MAX_SCRIPT_PREVIEW = 64 * 1024
 TOKEN_TTL_SECONDS = 3600
-ALLOWED_SUBDIRS = sv.LINKED_SUBDIRS
 _TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")
 _OPEN_RE = re.compile(r'^<!-- talaria:file path="([^"]*)" encoding="(utf-8|base64)" -->$')
 _CLOSE = "<!-- /talaria:file -->"
@@ -82,14 +79,10 @@ def export_skill(name: str, fmt: str, project: Optional[str] = None) -> dict[str
     with suppress(Exception):
         from tools.skills_tool import _read_skill_text, _safe_frontmatter
         shown = str(_safe_frontmatter(content=_read_skill_text(skill_dir / "SKILL.md")).get("name") or shown)
-    manifest = sv.linked_files(skill_dir)
-    files: list[tuple[str, bytes]] = []
-    for entry in manifest:
-        target = sv.resolve_linked_file(skill_dir, entry["path"])
-        if target is not None:
-            files.append((entry["path"], target.read_bytes()))
+    paths = list(sv.linked_paths(skill_dir))
+    files = [(rel, target.read_bytes()) for rel, target in paths]
     skill_raw = (skill_dir / "SKILL.md").read_bytes()
-    scripts = sum(1 for e in manifest if e["script"])
+    scripts = sum(sv._is_script(target, rel) for rel, target in paths)
     if fmt == "zip":
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
@@ -111,58 +104,6 @@ def export_skill(name: str, fmt: str, project: Optional[str] = None) -> dict[str
 
 # --- import: unpack -----------------------------------------------------------------------------
 
-def _clean_member(rel: str) -> str:
-    """A validated relative path inside a skill, or a 400 with the reason."""
-    if not rel or rel.startswith("/") or "\\" in rel or "\x00" in rel or re.match(r"^[A-Za-z]:", rel):
-        raise _bad(f"The file has an unsafe path: {rel!r}.")
-    parts = rel.split("/")
-    if any(p in ("", ".", "..") for p in parts):
-        raise _bad(f"The file has an unsafe path: {rel!r}.")
-    if any(p.startswith(".") for p in parts):
-        raise _bad(f"The file {rel} is hidden; skills cannot carry hidden files.")
-    if rel != "SKILL.md" and (len(parts) < 2 or parts[0] not in ALLOWED_SUBDIRS):
-        raise _bad(f"The file {rel} is outside SKILL.md and the references, templates, scripts "
-                   "and assets folders.")
-    return rel
-
-
-def _unpack_zip(raw: bytes) -> dict[str, bytes]:
-    try:
-        z = zipfile.ZipFile(io.BytesIO(raw))
-    except zipfile.BadZipFile as exc:
-        raise _bad("This is not a zip file, or it is damaged.") from exc
-    infos = [i for i in z.infolist() if not i.is_dir() and "__MACOSX/" not in i.filename
-             and i.filename.rsplit("/", 1)[-1] != ".DS_Store"]
-    if len(infos) > MAX_FILES:
-        raise _bad(f"The archive has more than {MAX_FILES} files.")
-    for i in infos:
-        if stat.S_ISLNK(i.external_attr >> 16):
-            raise _bad(f"The archive contains a link ({i.filename}); links are not allowed.")
-    if sum(i.file_size for i in infos) > MAX_UNPACKED_BYTES:
-        raise _bad("The archive is larger than 50 MB unpacked.")
-    names = [i.filename for i in infos]
-    for n in names:  # judge raw names before any stripping
-        if n.startswith("/") or "\\" in n or ".." in n.split("/"):
-            raise _bad(f"The file has an unsafe path: {n!r}.")
-    tops = {n.split("/", 1)[0] for n in names if "/" in n}
-    strip = ""
-    if len(tops) == 1 and all(n.startswith(next(iter(tops)) + "/") for n in names):
-        strip = next(iter(tops)) + "/"
-    out: dict[str, bytes] = {}
-    total = 0
-    for i in infos:
-        rel = _clean_member(i.filename[len(strip):])
-        if rel in out:
-            raise _bad(f"The file {rel} appears twice.")
-        with z.open(i) as fh:
-            data = fh.read(MAX_UNPACKED_BYTES - total + 1)  # a lying header cannot exceed the cap
-        total += len(data)
-        if total > MAX_UNPACKED_BYTES:
-            raise _bad("The archive is larger than 50 MB unpacked.")
-        out[rel] = data
-    return out
-
-
 def _unpack_md(raw: bytes) -> dict[str, bytes]:
     text = _decode_text(raw)
     if text is None:
@@ -179,7 +120,7 @@ def _unpack_md(raw: bytes) -> dict[str, bytes]:
             continue
         if first:
             skill_end, first = i, False
-        rel, encoding = _clean_member(m.group(1)), m.group(2)
+        rel, encoding = validate_path(m.group(1)), m.group(2)
         if rel == "SKILL.md" or rel in out:
             raise _bad(f"The file {rel} appears twice.")
         fence_m = re.match(r"^(`{3,})\S*$", lines[i + 1]) if i + 1 < len(lines) else None
@@ -201,11 +142,7 @@ def _unpack_md(raw: bytes) -> dict[str, bytes]:
         i = j + 2
     # The exporter wrote skill_text + "\n" + the first marker, so the lines before it rejoin to skill_text.
     out["SKILL.md"] = "\n".join(lines[:skill_end]).encode("utf-8") if skill_end < len(lines) else raw
-    if len(out) - 1 > MAX_FILES:
-        raise _bad(f"The file has more than {MAX_FILES} embedded files.")
-    if sum(len(v) for v in out.values()) > MAX_UNPACKED_BYTES:
-        raise _bad("The file is larger than 50 MB unpacked.")
-    return out
+    return resolve_links({k: v for k, v in out.items() if not ignored_path(k)}, {})
 
 
 def _quarantine_root() -> Path:
@@ -262,9 +199,7 @@ def _skill_is_installed(name: str, scope: str, project: Optional[str]) -> bool:
 
 
 def preview_import(filename: str, data_b64: str) -> dict[str, Any]:
-    from tools.skill_manager_tool import (
-        VALID_NAME_RE, MAX_NAME_LENGTH, _validate_content_size, _validate_frontmatter)
-    from tools.skills_tool import _safe_frontmatter
+    from tools.skill_manager_tool import _validate_name
     try:
         raw = base64.b64decode(data_b64 or "", validate=True)
     except (binascii.Error, ValueError) as exc:
@@ -272,23 +207,27 @@ def preview_import(filename: str, data_b64: str) -> dict[str, Any]:
     if len(raw) > MAX_UPLOAD_BYTES:
         raise _bad("The file is larger than 10 MB.")
     lower = (filename or "").lower()
-    if lower.endswith(".zip"):
-        members = _unpack_zip(raw)
-    elif lower.endswith(".md"):
-        members = _unpack_md(raw)
-    else:
-        raise _bad("Choose a .zip, .skill.md or .md file.")
+    try:
+        if lower.endswith(".zip"):
+            members = unpack_zip(raw)
+        elif lower.endswith(".md"):
+            members = _unpack_md(raw)
+        else:
+            raise _bad("Choose a .zip, .skill.md or .md file.")
+    except ValueError as exc:
+        raise _bad(str(exc)) from exc
     if "SKILL.md" not in members:
         raise _bad("There is no SKILL.md in this file, so it is not a skill.")
     skill_text = _decode_text(members["SKILL.md"])
     if skill_text is None:
         raise _bad("SKILL.md is not valid UTF-8 text.")
-    if err := _validate_frontmatter(skill_text) or _validate_content_size(skill_text):
-        raise _bad(f"SKILL.md cannot be used: {err}")
-    fm = _safe_frontmatter(content=skill_text)
-    name = str(fm.get("name") or "").strip()
-    if not name or len(name) > MAX_NAME_LENGTH or not VALID_NAME_RE.match(name):
-        raise _bad(f"The skill name '{name}' is not valid. Use lowercase letters, numbers and hyphens.")
+    try:
+        fm = validate_document(skill_text)
+    except ValueError as exc:
+        raise _bad(str(exc)) from exc
+    name = fm["name"].strip()
+    if err := _validate_name(name):
+        raise _bad(err)
 
     root = _quarantine_root()
     _sweep(root)
@@ -308,7 +247,8 @@ def preview_import(filename: str, data_b64: str) -> dict[str, Any]:
     except BaseException:
         shutil.rmtree(token_dir, ignore_errors=True)
         raise
-    manifest = sv.linked_files(qdir)
+    manifest = [{"path": rel, "size": len(members[rel]), "script": sv._is_script(qdir / rel, rel)}
+                for rel in sorted(members) if rel != "SKILL.md"]
     scripts = []
     for e in manifest:
         if e["script"]:
@@ -331,12 +271,22 @@ def install_import(token: str, scope: Optional[str], project: Optional[str], sou
                    source_kind: str, enabled: bool) -> dict[str, Any]:
     from hermes_cli.config import load_config
     from hermes_cli.skills_config import get_disabled_skills, save_disabled_skills
+    from tools.skill_manager_tool import _validate_name
+    from tools.skills_hub_install import validate_staged_skill
     token_dir = _token_dir(token)
     if token_dir is None:
         raise _bad("This import expired or was already used. Choose the file again.", 404)
     meta = json.loads((token_dir / "meta.json").read_text(encoding="utf-8"))
     name = meta["name"]
+    if not isinstance(name, str) or _validate_name(name):
+        raise _bad("Invalid skill name in the preview.", 409)
     qdir = token_dir / name
+    try:
+        staged = validate_staged_skill(qdir)
+    except (OSError, ValueError) as exc:
+        raise _bad(f"Invalid skill in quarantine: {exc}", 409) from exc
+    if staged["name"].strip() != name:
+        raise _bad("The skill name changed after preview.", 409)
     scan = _scan(qdir, meta.get("filename", ""))  # re-checked now, not trusted from the preview
     if scan["policy"] == "block":
         raise _bad(scan["policy_reason"], 409)
@@ -357,10 +307,11 @@ def install_import(token: str, scope: Optional[str], project: Optional[str], sou
         raise _bad(already, 409)
     from hermes_constants import mkdir_under_hermes_home
     mkdir_under_hermes_home(dest.parent)
+    files = sorted(p.relative_to(qdir).as_posix() for p in qdir.rglob("*") if p.is_file() and p != qdir / "SKILL.md")
     shutil.move(str(qdir), str(dest))
     shutil.rmtree(token_dir, ignore_errors=True)
     sv.record_imported(manifest_root, name, {
-        "source": source, "source_kind": source_kind,
+        "source": source, "source_kind": source_kind, "files": files,
         "at": datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")})
     if not enabled:
         config = load_config()

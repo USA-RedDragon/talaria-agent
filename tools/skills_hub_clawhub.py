@@ -10,10 +10,11 @@ from typing import Any, Dict, List, Optional, Tuple
 import httpx
 
 from agent.retry_utils import parse_retry_after_seconds
+from tools.skill_import import unpack_zip
 from tools.skills_hub import _guarded_http_stream
 from tools.skills_hub_models import (
     GuardedFetchMixin, SkillBundle, SkillMeta, SkillSource, _cache_metas, _cached_metas, _get_json,
-    _validate_bundle_rel_path, hub,
+    hub,
 )
 
 logger = logging.getLogger("tools.skills_hub")
@@ -254,7 +255,11 @@ class ClawHubSource(GuardedFetchMixin, SkillSource):
 
         # Primary: ZIP bundle from /download. Fallback: version metadata with
         # inline/raw content (files may sit under version_data["version"]).
-        files = self._download_zip(slug, latest_version, owner=owner)
+        try:
+            files = self._download_zip(slug, latest_version, owner=owner)
+        except ValueError as exc:
+            logger.warning("Rejected ClawHub ZIP for %s: %s", slug, exc)
+            return None
         if "SKILL.md" not in files:
             version_data = self._get_json(
                 f"{self.BASE_URL}/skills/{slug}/versions/{latest_version}", params=owner_params,
@@ -491,12 +496,11 @@ class ClawHubSource(GuardedFetchMixin, SkillSource):
                     files[fname] = content
         return files
 
-    def _download_zip(self, slug: str, version: str, owner: Optional[str] = None) -> dict[str, str]:
-        """Download the skill ZIP from /download (bounded, streamed) and extract its text files."""
+    def _download_zip(self, slug: str, version: str, owner: Optional[str] = None) -> dict[str, str | bytes]:
+        """Download the bounded archive and preserve support files byte for byte."""
         import io
-        import zipfile
 
-        files: dict[str, str] = {}
+        files: dict[str, str | bytes] = {}
         params = {"slug": slug, "version": version}
         if owner:
             params["owner"] = owner
@@ -550,32 +554,15 @@ class ClawHubSource(GuardedFetchMixin, SkillSource):
                                 )
                                 return files
                             archive.write(chunk)
-                        archive.seek(0)
 
                 if retry_after_delay is not None:
                     if attempt < max_retries - 1:
                         time.sleep(retry_after_delay)
                     continue
 
-                with zipfile.ZipFile(archive) as zf:
-                    for info in zf.infolist():
-                        if info.is_dir():
-                            continue
-                        try:
-                            name = _validate_bundle_rel_path(info.filename)
-                        except ValueError:
-                            logger.debug("Skipping unsafe ZIP member path: %s", info.filename)
-                            continue
-                        if info.file_size > 500_000:  # skip large binaries
-                            logger.debug("Skipping large file in ZIP: %s (%d bytes)", name, info.file_size)
-                            continue
-                        try:
-                            files[name] = zf.read(info.filename).decode("utf-8")
-                        except (UnicodeDecodeError, KeyError):
-                            logger.debug("Skipping non-text file in ZIP: %s", name)
-                return files
-            except zipfile.BadZipFile:
-                logger.warning("ClawHub returned invalid ZIP for %s v%s", slug, version)
+                files.update(unpack_zip(archive.getvalue()))
+                if "SKILL.md" in files:
+                    files["SKILL.md"] = files["SKILL.md"].decode("utf-8")
                 return files
             except httpx.HTTPError as exc:
                 logger.debug("ClawHub ZIP download failed for %s v%s: %s", slug, version, exc)

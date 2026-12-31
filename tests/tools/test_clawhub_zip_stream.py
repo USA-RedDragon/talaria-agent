@@ -108,3 +108,36 @@ def test_stream_rechecks_redirect_policy_and_closes_clients(monkeypatch, destina
             assert len(requests) == 1
     assert requests[0].url.params["slug"] == "secret"
     assert clients and all(client.is_closed for client in clients)
+
+
+def test_zip_preserves_loose_files_and_flattens_links(monkeypatch):
+    data = io.BytesIO()
+    doc = "---\nname: demo\ndescription: Test\n---\n"
+    blob = b"\xff" * 500_001
+    with zipfile.ZipFile(data, "w") as archive:
+        link = zipfile.ZipInfo("demo/SKILL.md")
+        link.create_system = 3
+        link.external_attr = 0o120777 << 16
+        archive.writestr(link, "GUIDE.md")
+        archive.writestr("demo/GUIDE.md", doc)
+        archive.writestr("demo/.env.example", "port=1")
+        archive.writestr("demo/.git/config", "ignored")
+        archive.writestr("demo/model.bin", blob)
+    _mock_download(monkeypatch, data.getvalue(), {})
+    files = clawhub.ClawHubSource()._download_zip("demo", "1")
+    assert set(files) == {"SKILL.md", "GUIDE.md", ".env.example", "model.bin"}
+    assert files["SKILL.md"] == doc
+    assert files["model.bin"] == blob
+
+
+def test_invalid_zip_member_rejects_archive_without_metadata_fallback(monkeypatch):
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as archive:
+        archive.writestr("SKILL.md", "---\nname: demo\ndescription: Test\n---\n")
+        archive.writestr("../oops", "rejected")
+    _mock_download(monkeypatch, data.getvalue(), {})
+    source = clawhub.ClawHubSource()
+    monkeypatch.setattr(source, "_skill_detail", lambda _: ("demo", {}))
+    monkeypatch.setattr(source, "_resolve_latest_version", lambda *a, **k: "1")
+    monkeypatch.setattr(source, "_get_json", lambda *a, **k: pytest.fail("retried rejected bundle"))
+    assert source.fetch("demo") is None

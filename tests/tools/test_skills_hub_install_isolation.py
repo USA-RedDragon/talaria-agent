@@ -22,11 +22,11 @@ def hub_dirs(tmp_path, monkeypatch):
         "QUARANTINE_DIR": hub_dir / "quarantine", "AUDIT_LOG": hub_dir / "audit.log",
         "TAPS_FILE": hub_dir / "taps.json", "INDEX_CACHE_DIR": hub_dir / "index-cache",
     }.items():
-        monkeypatch.setattr(hub, name, value, raising=False)
+        monkeypatch.setitem(vars(hub), name, value)
     return skills_dir, hub_dir
 
 
-def _bundle(body: str = "---\nname: demo\n---\n") -> SkillBundle:
+def _bundle(body: str = "---\nname: demo\ndescription: test\n---\n") -> SkillBundle:
     return SkillBundle(name="demo", files={"SKILL.md": body}, source="official",
                        identifier="official/demo", trust_level="builtin")
 
@@ -145,3 +145,30 @@ def test_failed_quarantine_write_leaves_no_partial_tree(hub_dirs, monkeypatch, e
     with pytest.raises(type(exc)):
         quarantine_bundle(bundle)
     assert list((hub_dir / "quarantine").iterdir()) == []
+
+
+@pytest.mark.parametrize("doc", [None, b"\xff", b"---\nname: demo\n---\n", b"---\ndescription: example\n---\n"])
+def test_install_rejects_invalid_staged_document_before_replacing_skill(hub_dirs, doc):
+    skills, _ = hub_dirs
+    bundle = _bundle("---\nname: demo\ndescription: test\n---\n")
+    staged = quarantine_bundle(bundle)
+    existing = skills / "demo"
+    existing.mkdir()
+    (existing / "SKILL.md").write_text("original")
+    document = staged / "SKILL.md"
+    if doc is None:
+        document.unlink()
+    else:
+        document.write_bytes(doc)
+    result = type("Scan", (), {"verdict": "safe", "scan_provenance": None})()
+    with pytest.raises(ValueError):
+        install_from_quarantine(staged, "demo", "", bundle, result)
+    assert (existing / "SKILL.md").read_text() == "original"
+
+
+def test_quarantine_rejects_overfull_catalog_before_staging(hub_dirs):
+    bundle = _bundle()
+    bundle.files.update({str(i): b"" for i in range(200)})
+    with pytest.raises(ValueError):
+        quarantine_bundle(bundle)
+    assert not list((hub_dirs[1] / "quarantine").glob("*"))

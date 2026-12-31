@@ -10,6 +10,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
 from pathlib import Path
 
+import httpx
 import pytest
 from rich.console import Console
 
@@ -192,16 +193,6 @@ def test_github_fetches_pin_to_the_tree_revision(monkeypatch):
     source = GitHubSource(GitHubAuth())
     fetched: list[tuple[str, dict | None]] = []
 
-    def _fake_content(repo, path, ref=None):
-        fetched.append((path, {"ref": ref} if ref else None))
-        return SKILL_MD if path.endswith("SKILL.md") else "x"
-
-    monkeypatch.setattr(source, "_fetch_file_content", _fake_content)
-    monkeypatch.setattr(
-        source,
-        "_fetch_file_bytes",
-        lambda repo, path, ref=None: fetched.append((path, {"ref": ref} if ref else None)) or b"x",
-    )
     source._tree_cache["owner/repo"] = (
         "main",
         [
@@ -212,10 +203,11 @@ def test_github_fetches_pin_to_the_tree_revision(monkeypatch):
     source._tree_revisions["owner/repo"] = "treesha123"
 
     minimal_skill = "---\nname: x\ndescription: x\n---\nSee [the format](CONTEXT-FORMAT.md).\n"
-    monkeypatch.setattr(
-        source, "_fetch_file_content",
-        lambda repo, path, ref=None: fetched.append((path, {"ref": ref} if ref else None)) or minimal_skill,
-    )
+    def download(repo, path, ref=None):
+        fetched.append((path, {"ref": ref} if ref else None))
+        return minimal_skill.encode() if path.endswith("SKILL.md") else b"x"
+
+    monkeypatch.setattr(source, "_fetch_file_bytes", download)
 
     bundle = source.fetch("owner/repo/skill")
 
@@ -225,14 +217,16 @@ def test_github_fetches_pin_to_the_tree_revision(monkeypatch):
         assert params == {"ref": "treesha123"}, path
 
 
-def test_github_source_rejects_symlink_in_referenced_directory(monkeypatch):
+def test_github_source_rejects_escaping_symlink_in_referenced_directory(monkeypatch):
     source = GitHubSource(GitHubAuth())
-    monkeypatch.setattr(source, "_fetch_file_content", lambda _repo, path, ref=None: SKILL_MD if path.endswith("SKILL.md") else "x")
+    monkeypatch.setattr(source, "_fetch_file_bytes", lambda *a, **kw: SKILL_MD.encode())
+    monkeypatch.setattr(source.auth, "get_headers", dict)
+    monkeypatch.setattr(source, "_github_get", lambda *a, **kw: httpx.Response(200, content=b"../../outside"))
     source._tree_cache["owner/repo"] = (
         "main",
         [
             {"path": "skill/SKILL.md", "type": "blob", "mode": "100644"},
-            {"path": "skill/references/guide.md", "type": "blob", "mode": "120000"},
+            {"path": "skill/references/guide.md", "type": "blob", "mode": "120000", "sha": "a" * 40},
         ],
     )
 
@@ -251,12 +245,10 @@ def test_github_source_fetch_downloads_full_skill_directory(monkeypatch):
         "---\nname: full-dir\ndescription: d\n---\n"
         "See [audit](reference/audit.md) and run `node scripts/pin.mjs`.\n"
     )
-    fetched: list = []
-    monkeypatch.setattr(source, "_fetch_file_content", lambda _repo, path, ref=None: skill_md)
-    monkeypatch.setattr(
-        source, "_fetch_file_bytes",
-        lambda _repo, path, ref=None: fetched.append(path) or b"content-of-" + path.encode(),
-    )
+    monkeypatch.setattr(source.auth, "get_headers", dict)
+    monkeypatch.setattr(source, "_github_get", lambda *a, **kw: httpx.Response(200, content=b"audit.md"))
+    monkeypatch.setattr(source, "_fetch_file_bytes", lambda repo, path, ref: (
+        skill_md.encode() if path.endswith("SKILL.md") else b"content-of-" + path.encode()))
     source._tree_cache["owner/repo"] = (
         "main",
         [
@@ -265,8 +257,7 @@ def test_github_source_fetch_downloads_full_skill_directory(monkeypatch):
             {"path": "skill/reference/deep/native.md", "type": "blob", "mode": "100644"},
             {"path": "skill/scripts/pin.mjs", "type": "blob", "mode": "100644"},
             {"path": "skill/LICENSE", "type": "blob", "mode": "100644"},
-            # skipped: symlink, hidden file, pyc, out-of-prefix
-            {"path": "skill/reference/link.md", "type": "blob", "mode": "120000"},
+            {"path": "skill/reference/link.md", "type": "blob", "mode": "120000", "sha": "a" * 40},
             {"path": "skill/.hidden", "type": "blob", "mode": "100644"},
             {"path": "skill/scripts/x.pyc", "type": "blob", "mode": "100644"},
             {"path": "other/README.md", "type": "blob", "mode": "100644"},
@@ -280,22 +271,24 @@ def test_github_source_fetch_downloads_full_skill_directory(monkeypatch):
         "SKILL.md",
         "reference/audit.md",
         "reference/deep/native.md",
+        "reference/link.md",
+        ".hidden",
         "scripts/pin.mjs",
         "LICENSE",
     }
+    assert bundle.files["reference/link.md"] == bundle.files["reference/audit.md"]
 
 
 def test_github_source_fetch_dangling_linked_reference_warns_not_aborts(monkeypatch):
     """A SKILL.md-linked references/ path absent from the tree installs
     without the file (dangling links are prose over-matches / repo-only dev
-    tools — #66760/#90081); a SYMLINKED referenced path still hard-rejects."""
+    tools — #66760/#90081); a link missing its blob still hard-rejects."""
     source = GitHubSource(GitHubAuth())
     skill_md = (
         "---\nname: dangling\ndescription: d\n---\n"
         "Read [the guide](references/guide.md).\n"
     )
-    monkeypatch.setattr(source, "_fetch_file_content", lambda _repo, path, ref=None: skill_md)
-    monkeypatch.setattr(source, "_fetch_file_bytes", lambda _repo, path, ref=None: b"x")
+    monkeypatch.setattr(source, "_fetch_file_bytes", lambda _repo, path, ref=None: skill_md.encode())
 
     # Missing entirely -> installs without it.
     source._tree_cache["owner/repo"] = (
@@ -306,7 +299,6 @@ def test_github_source_fetch_dangling_linked_reference_warns_not_aborts(monkeypa
     assert bundle is not None
     assert "references/guide.md" not in bundle.files
 
-    # Present as a symlink -> hard rejection.
     source._tree_cache["owner/repo"] = (
         "main",
         [

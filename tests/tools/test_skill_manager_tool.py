@@ -141,17 +141,22 @@ class TestValidateFilePath:
         assert _validate_file_path("scripts/train.py") is None
         assert _validate_file_path("assets/image.png") is None
 
-    def test_path_traversal_blocked(self):
-        assert _validate_file_path("references/../../../etc/passwd") is not None
+    @pytest.mark.parametrize("rel", ["references/../../../etc/passwd", "../SKILL.md", "/SKILL.md",
+                                     "a/../SKILL.md", "./SKILL.md", r"..\SKILL.md", ".git/../file"])
+    def test_path_traversal_blocked(self, rel):
+        assert _validate_file_path(rel) is not None
 
-
-    def test_skill_md_traversal_still_rejected(self):
-        # The SKILL.md exception must not weaken the traversal guard.
-        assert _validate_file_path("../SKILL.md") is not None
-
-    def test_other_root_md_still_rejected(self):
-        # Only SKILL.md gets the root-level exception, not arbitrary files.
-        assert _validate_file_path("README.md") is not None
+    @pytest.mark.parametrize("rel", ["README.md", ".env.example", "OTHER.md", "a/b/c/no-extension"])
+    def test_loose_file_round_trip(self, tmp_path, rel):
+        with _skill_dir(tmp_path):
+            _create_skill("my-skill", VALID_SKILL_CONTENT)
+            target = tmp_path / "my-skill" / rel
+            assert _write_file("my-skill", rel, "before")["success"]
+            assert _patch_skill("my-skill", "before", "after", file_path=rel)["success"]
+            assert target.read_text() == "after"
+            assert _remove_file("my-skill", "missing")["available_files"] == [rel]
+            assert _remove_file("my-skill", rel)["success"]
+            assert not target.exists()
 
 
 # ---------------------------------------------------------------------------
@@ -578,6 +583,53 @@ class TestDeleteSkill:
 
 
 class TestWriteFile:
+    @pytest.mark.parametrize("rel", [".git/config", "x/.hg/a", "x/.svn", "references/.DS_Store", "__MACOSX/a"])
+    def test_junk_is_a_noop(self, tmp_path, rel):
+        with _skill_dir(tmp_path):
+            _create_skill("my-skill", VALID_SKILL_CONTENT)
+            target = tmp_path / "my-skill" / rel
+            assert _write_file("my-skill", rel, "before")["success"]
+            assert not target.exists()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("before")
+            assert _patch_skill("my-skill", "before", "after", file_path=rel)["success"]
+            assert _remove_file("my-skill", rel)["success"]
+            assert target.read_text() == "before"
+            assert not _remove_file("my-skill", "missing")["available_files"]
+
+    @pytest.mark.require_symlinks
+    def test_root_authoring_through_alias(self, tmp_path):
+        with _skill_dir(tmp_path):
+            _create_skill("my-skill", VALID_SKILL_CONTENT)
+            root = tmp_path / "my-skill" / "SKILL.md"
+            alias = root.parent / "references/alias.md"
+            alias.parent.mkdir(exist_ok=True)
+            alias.symlink_to(root)
+            rel = "references/alias.md"
+            assert not _write_file("my-skill", rel, LONG_DESC_CONTENT)["success"]
+            assert not _patch_skill("my-skill", "description:", "bad:", file_path=rel)["success"]
+            assert not _write_file("my-skill", "SKILL.md", "invalid")["success"]
+            assert not _remove_file("my-skill", "SKILL.md")["success"]
+            assert root.read_text() == VALID_SKILL_CONTENT
+
+    @pytest.mark.require_symlinks
+    def test_root_symlink_escape_blocked(self, tmp_path):
+        with _skill_dir(tmp_path):
+            _create_skill("my-skill", VALID_SKILL_CONTENT)
+            root = tmp_path / "my-skill" / "SKILL.md"
+            outside = tmp_path / "outside.md"
+            root.rename(outside)
+            root.symlink_to(outside)
+            assert not _edit_skill("my-skill", VALID_SKILL_CONTENT_2)["success"]
+            assert not _patch_skill("my-skill", "Step 1", "Step 2")["success"]
+            assert outside.read_text() == VALID_SKILL_CONTENT
+
+    def test_nested_skill_still_requires_a_short_description(self, tmp_path):
+        with _skill_dir(tmp_path):
+            _create_skill("my-skill", VALID_SKILL_CONTENT)
+            result = _write_file("my-skill", "nested/SKILL.md", LONG_DESC_CONTENT)
+            assert not result["success"] and "60" in result["error"]
+
     def test_write_reference_file(self, tmp_path):
         with _skill_dir(tmp_path):
             _create_skill("my-skill", VALID_SKILL_CONTENT)

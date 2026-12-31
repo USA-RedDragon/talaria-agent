@@ -4,7 +4,7 @@
 Skills are the agent's procedural memory (narrow "how to do X"; MEMORY.md/USER.md are
 broad, declarative). New skills land in ~/.hermes/skills/ (or ``skills.create_dir``);
 existing skills (bundled, hub, user) are modified in place. Layout:
-``<skills>/[category/]<skill>/SKILL.md`` + optional ``references/ templates/ scripts/ assets/``.
+``<skills>/[category/]<skill>/SKILL.md`` + optional supporting files anywhere below the skill root.
 """
 
 import contextvars as _ctxvars
@@ -28,6 +28,7 @@ from agent.skill_utils import (
     is_skill_description_truncated_for_prompt,
     parse_frontmatter as _parse_frontmatter,
     SKILL_PROMPT_DESC_LIMIT)
+from tools.skill_import import ignored_path, validate_path
 from tools.skill_manager_guards import (
     _background_review_delete_guard, _background_review_preflight, _background_review_read_before_write_guard,
     _containing_skills_root, _curator_consolidation_delete_guard, _is_path_redirect, _pinned_guard,
@@ -108,7 +109,7 @@ MAX_DESCRIPTION_LENGTH = 1024
 MAX_SKILL_CONTENT_CHARS = 100_000   # ~36k tokens at 2.75 chars/token
 MAX_SKILL_FILE_BYTES = 1_048_576    # 1 MiB per supporting file
 VALID_NAME_RE = re.compile(r'^[a-z0-9][a-z0-9._-]*$')  # filesystem-safe, URL-friendly
-ALLOWED_SUBDIRS = {"references", "templates", "scripts", "assets"}  # for write_file/remove_file
+
 _FRONTMATTER_END_RE = re.compile(r'\n---\s*\n')
 _NAME_RULE = "Use lowercase letters, numbers, hyphens, dots, and underscores."
 
@@ -445,32 +446,39 @@ def _skill_not_found_error(name: str, suffix: str = "") -> str:
 
 
 def _validate_file_path(file_path: str) -> Optional[str]:
-    """Validate a write_file/remove_file path: under an allowed subdir, no escape."""
-    from tools.path_security import has_traversal_component
     if not file_path:
         return "file_path is required."
-    parts = Path(file_path).parts
-    # Traversal first, so the SKILL.md exception is unreachable by a traversal-laden path.
-    if has_traversal_component(file_path):
-        return "Path traversal ('..') is not allowed."
-    # SKILL.md lives at the skill root; accept 'SKILL.md' and '<skill>/SKILL.md'.
-    if parts and parts[-1] == "SKILL.md" and len(parts) in (1, 2):
-        return None
-    if not parts or parts[0] not in ALLOWED_SUBDIRS:
-        allowed = ", ".join(sorted(ALLOWED_SUBDIRS))
-        return f"File must be under one of: {allowed}. Got: '{file_path}'"
-    if len(parts) < 2:
-        return f"Provide a file path, not just a directory. Example: '{parts[0]}/myfile.md'"
+    try:
+        validate_path(file_path)
+    except ValueError as exc:
+        return str(exc)
     return None
 
 
+def _ignored_file_op(action, file_path):
+    return (action in ("write_file", "patch", "remove_file") and isinstance(file_path, str)
+            and ignored_path(file_path) and not _validate_file_path(file_path))
+
+
 def _resolve_supporting_file(skill_dir: Path, file_path: str):
-    """Validate ``file_path`` and resolve it inside ``skill_dir``
-    -> ``(target, None)`` | ``(None, error_dict)``."""
-    from tools.path_security import validate_within_dir
-    target = skill_dir / (file_path or "")
-    err = _validate_file_path(file_path) or validate_within_dir(target, skill_dir)
-    return (None, _err(err)) if err else (target, None)
+    if err := _validate_file_path(file_path):
+        return None, _err(err)
+    if ignored_path(file_path):
+        return None, {"success": True}
+    target = skill_dir / file_path
+    root = skill_dir / "SKILL.md"
+    try:
+        resolved = target.resolve().relative_to(skill_dir.resolve())
+        if ignored_path(resolved.as_posix()):
+            return None, {"success": True}
+        if target.exists():
+            if not target.is_file():
+                return None, _err("Provide a path to a regular file.")
+            if target != root and target.samefile(root):
+                return None, _err("Use SKILL.md directly, not an alias.")
+    except (ValueError, OSError, RuntimeError) as exc:
+        return None, _err(f"Path escapes allowed directory or cannot be resolved: {exc}")
+    return target, None
 
 
 def _locate_for_write(name: str, action: str, not_found_suffix: str = ""):
@@ -494,8 +502,11 @@ def _guarded_write(name: str, skill_dir: Path, target: Path, action: str, label:
         if read_guard := _background_review_read_before_write_guard(name, target, action, label):
             return read_guard
         original = target.read_text(encoding="utf-8-sig")
-    if target == skill_dir / "SKILL.md" and (err := _description_budget_error(content, before=original)):
-        return _err(err)
+    if target == skill_dir / "SKILL.md" or target.resolve().name.casefold() == "skill.md":
+        if action in ("patch", "write_file") and (err := _validate_frontmatter(content)):
+            return _err(f"Patch would break SKILL.md structure: {err}" if action == "patch" else err)
+        if err := _description_budget_error(content, before=original):
+            return _err(err)
     scope, baseline, scan_error = _scan_baseline(skill_dir, target)
     if scan_error:
         return _err(scan_error)
@@ -603,7 +614,10 @@ def _edit_skill(name: str, content: str) -> dict[str, Any]:
         return _err(err)
     skill_dir, guard = _locate_for_write(name, "edit")
     # SKILL.md always exists here (_find_skill requires it), so a blocked scan restores it.
-    if guard := guard or _guarded_write(name, skill_dir, skill_dir / "SKILL.md", "edit", "SKILL.md", content):
+    if guard:
+        return guard
+    target, guard = _resolve_supporting_file(skill_dir, "SKILL.md")
+    if guard := guard or _guarded_write(name, skill_dir, target, "edit", "SKILL.md", content):
         return guard
     result = {
         "success": True, "message": f"Skill '{name}' updated (full rewrite).",
@@ -624,12 +638,9 @@ def _patch_skill(name: str, old_string: str, new_string: str, file_path: str | N
     if guard:
         return guard
     target_label = file_path or "SKILL.md"
-    if file_path:
-        target, err = _resolve_supporting_file(skill_dir, file_path)
-        if err:
-            return err
-    else:
-        target = skill_dir / "SKILL.md"
+    target, err = _resolve_supporting_file(skill_dir, target_label)
+    if err:
+        return err
     if not target.exists():
         return _err(f"File not found: {target.relative_to(skill_dir)}")
     if read_guard := _background_review_read_before_write_guard(name, target, "patch", target_label):
@@ -648,8 +659,6 @@ def _patch_skill(name: str, old_string: str, new_string: str, file_path: str | N
         return _err(match_error) | {"file_preview": _clip(content, 500, "...")}
     if err := _validate_content_size(new_content, label=target_label):
         return _err(err)
-    if not file_path and (err := _validate_frontmatter(new_content)):
-        return _err(f"Patch would break SKILL.md structure: {err}")
     if guard := _guarded_write(name, skill_dir, target, "patch", target_label, new_content):
         return guard
     result = {
@@ -660,7 +669,7 @@ def _patch_skill(name: str, old_string: str, new_string: str, file_path: str | N
         result["note"] = "\n".join(correction_notes)
     # SKILL.md grows by patches, not by creates: surface findings on the patch that crosses a line
     # (oversized-body, incident-log-shape) — a clean patch attaches nothing and stays quiet.
-    if not file_path:
+    if target == skill_dir / "SKILL.md":
         _attach_lint_findings(result, target, before=content)
     return _scope_result(result, skill_dir, new_string)
 
@@ -742,9 +751,12 @@ def _remove_file(name: str, file_path: str) -> dict[str, Any]:
     target, err = _resolve_supporting_file(skill_dir, file_path)
     if err:
         return err
-    if not target.exists():  # list what IS there so the model can pick the right path
-        available = [str(f.relative_to(skill_dir)) for subdir in ALLOWED_SUBDIRS
-                     if (skill_dir / subdir).exists() for f in (skill_dir / subdir).rglob("*") if f.is_file()]
+    if target == skill_dir / "SKILL.md":
+        return _err("Cannot remove SKILL.md as a supporting file.")
+    if not target.exists():
+        available = sorted(rel for f in skill_dir.rglob("*")
+                           if (rel := f.relative_to(skill_dir).as_posix()) != "SKILL.md"
+                           and not ignored_path(rel) and not f.is_symlink() and f.is_file())
         return _err(f"File '{file_path}' not found in skill '{name}'.", available_files=available or None)
     if read_guard := _background_review_read_before_write_guard(name, target, "remove_file", file_path):
         return read_guard
@@ -905,6 +917,8 @@ def skill_manage(
     if operations is not None:
         return _skill_manage_batch(
             operations, default_name=name or None, task_id=task_id, session_id=session_id)
+    if _ignored_file_op(action, file_path):
+        return json.dumps({"success": True})
     if (preflight := _background_review_preflight(action, name)) is not None:
         return json.dumps(preflight, ensure_ascii=False)
     # Approval gate: skills are too large to review inline, so they always stage regardless
@@ -997,8 +1011,8 @@ _NEW_STRING = {"type": "string", "description": "Replacement; empty string delet
 _FILE_PATH = {
     "type": "string",
     "description": (
-        "Path RELATIVE to the skill's own directory, e.g. 'references/api.md' — no leading "
-        "slash, never absolute; first segment references/, templates/, scripts/, or assets/."
+        "Path RELATIVE to the skill's own directory, e.g. 'README.md' or 'docs/api.md'. "
+        "No absolute paths or '..'."
     ),
 }  # stated once (write_file); patch/remove_file point at it
 

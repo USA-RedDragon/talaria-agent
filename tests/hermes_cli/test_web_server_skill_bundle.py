@@ -164,8 +164,9 @@ class TestPreviewZip:
     @pytest.mark.parametrize("entries,sentence", [
         ({"x/SKILL.md": SKILL_MD.format(name="x"), "/etc/passwd": "p"}, "path"),
         ({"x/SKILL.md": SKILL_MD.format(name="x"), "x/../../evil.md": "p"}, "path"),
-        ({"x/SKILL.md": SKILL_MD.format(name="x"), "x/README.md": "p"}, "README.md"),
-        ({"x/SKILL.md": SKILL_MD.format(name="x"), "x/other/y.md": "p"}, "other/y.md"),
+        ({"C:/SKILL.md": SKILL_MD.format(name="x")}, "path"),
+        ({"x/SKILL.md": SKILL_MD.format(name="x"), "../.git/config": "p"}, "path"),
+        ({"x/SKILL.md": "---\nname: x\ndescription: ''\n---\nBody"}, "description"),
         ({"x/references/a.md": "no skill md"}, "SKILL.md"),
         ({"x/SKILL.md": "no front matter"}, "frontmatter"),
     ])
@@ -244,11 +245,13 @@ class TestPreviewMd:
         r = client.post("/api/skills/import/preview", json={"filename": "thing.skill.md", "data": b64(text.encode())})
         assert r.status_code == 400
 
-    def test_blocks_outside_subdirs(self, client, home):
+    def test_loose_markdown_file(self, client, skills):
         text = (SKILL_MD.format(name="thing") + '\n<!-- talaria:file path="notes.md" encoding="utf-8" -->\n'
                 "```md\nhi\n```\n<!-- /talaria:file -->\n")
         r = client.post("/api/skills/import/preview", json={"filename": "thing.skill.md", "data": b64(text.encode())})
-        assert r.status_code == 400
+        assert r.status_code == 200, r.text
+        install(client, r.json()["token"])
+        assert (skills / "thing/notes.md").read_text() == "hi"
 
     def test_unterminated_block(self, client, home):
         text = SKILL_MD.format(name="thing") + '\n<!-- talaria:file path="references/a.md" encoding="utf-8" -->\n```md\nhi\n'
@@ -270,6 +273,84 @@ def zip_of(name="invoice-check", **extra):
 
 
 class TestInstall:
+    @pytest.mark.parametrize("linked", [False, True])
+    def test_inline_reference(self, client, skills, linked):
+        text = SKILL_MD.format(name="normal") + "[Other Doc](OTHER.md)\n"
+        doc = "GUIDE.md" if linked else "SKILL.md"
+        links = [("normal/SKILL.md", "GUIDE.md")] if linked else []
+        raw = make_zip({f"normal/{doc}": text, "normal/OTHER.md": "details"}, links)
+        pv = preview(client, "normal.zip", raw)
+        assert pv["skill_md"] == text
+        assert "OTHER.md" in {entry["path"] for entry in pv["files"]}
+        install(client, pv["token"])
+        root = skills / "normal"
+        assert not (root / "SKILL.md").is_symlink()
+        assert (root / "SKILL.md").read_text() == text
+        assert (root / "OTHER.md").read_text() == "details"
+
+    @pytest.mark.parametrize("path,mention", [
+        ("README.md", ""), ("OTHER.md", ""), ("OTHER.md", "./OTHER.md"),
+        ("docs/OTHER.md", "[Doc](docs/OTHER.md)"), ("OTHER.md", "[Doc](OTHER.md#anchor)"),
+        ("OTHER.md", "<OTHER.md>"), ("OTHER.md", "`OTHER.md`"), ("OTHER.md", "OTHER.md"),
+        ("OTHER.md", "[x]: OTHER.md"), ("Other Doc.md", "[Doc](Other%20Doc.md)"),
+        ("OTHER.md", "[Doc](other.md)"), ("OTHER.md", "[Doc](./docs/../OTHER.md)"),
+    ])
+    def test_loose_files(self, client, skills, path, mention):
+        text = SKILL_MD.format(name="normal") + mention
+        raw = make_zip({"folder/SKILL.md": text, f"folder/{path}": "details"})
+        pv = preview(client, "normal.zip", raw)
+        install(client, pv["token"])
+        assert (skills / "normal" / path).read_text() == "details"
+
+    def test_dotfiles(self, client, skills):
+        raw = make_zip({"normal/SKILL.md": SKILL_MD.format(name="normal"),
+                        "normal/.env.example": "example", "normal/.git/config": "junk",
+                        "normal/.DS_Store": "junk", "__MACOSX/._normal": "junk"})
+        pv = preview(client, "normal.zip", raw)
+        assert [f["path"] for f in pv["files"]] == [".env.example"]
+        install(client, pv["token"])
+        root = skills / "normal"
+        assert {p.name for p in root.iterdir()} == {"SKILL.md", ".env.example"}
+        assert (root / ".env.example").read_text() == "example"
+        assert not (root / ".env.example").stat().st_mode & 0o111
+
+    @pytest.mark.parametrize("target", ["../other.md", "/other.md", "SKILL.md", "absent.md"])
+    def test_invalid_link(self, client, home, target):
+        raw = make_zip({"x/other.md": SKILL_MD.format(name="x")}, [("x/SKILL.md", target)])
+        assert "link" in preview(client, "x.zip", raw, 400)["detail"]
+        assert not quarantine_dirs(home)
+
+    def test_relative_zip_root(self, client, skills):
+        raw = make_zip({"./": "", "./SKILL.md": SKILL_MD.format(name="normal"), "./README": "ok"})
+        install(client, preview(client, "normal.zip", raw)["token"])
+        assert (skills / "normal/README").read_text() == "ok"
+
+    def test_resolved_size_limit(self, client, home, monkeypatch):
+        from tools import skill_import
+
+        text = SKILL_MD.format(name="normal")
+        monkeypatch.setattr(skill_import, "MAX_BYTES", len(text) + 12)
+        raw = make_zip({"GUIDE.md": text}, [("SKILL.md", "GUIDE.md")])
+        assert "unpacked" in preview(client, "normal.zip", raw, 400)["detail"]
+        assert not quarantine_dirs(home)
+
+    @pytest.mark.parametrize("path", ["a" * 256, "x/" * 1024 + "y", "../.git/", "C:/folder/"])
+    def test_unsafe_member(self, client, home, path):
+        raw = make_zip({"SKILL.md": SKILL_MD.format(name="normal"), path: ""})
+        assert "unsafe path" in preview(client, "normal.zip", raw, 400)["detail"]
+        assert not quarantine_dirs(home)
+
+    def test_link_chain(self, client, skills):
+        text = SKILL_MD.format(name="normal")
+        raw = make_zip({"normal/GUIDE.md": text}, [("normal/SKILL.md", "./docs/link"),
+                                                   ("normal/docs/link", "../GUIDE.md")])
+        install(client, preview(client, "normal.zip", raw)["token"])
+        assert (skills / "normal/SKILL.md").read_text() == text
+
+    def test_description_not_author_linted(self, client, home):
+        text = SKILL_MD.format(name="normal").replace("a test skill", "d" * 1100)
+        assert preview(client, "normal.md", text.encode())["description"] == "d" * 1100
+
     def test_installs_global(self, client, skills, home):
         pv = preview(client, "invoice-check.skill.zip", zip_of())
         out = install(client, pv["token"])
@@ -316,6 +397,34 @@ class TestInstall:
         _write_skill(skills, "invoice-check")
         r = install(client, pv["token"], status=409)
         assert r["detail"] == "A skill named invoice-check is already installed."
+
+    def test_uploaded_files_visible_after_install(self, client, skills):
+        files = {"README.md": "notes", ".env.example": "example", "docs/a.md": "extra"}
+        raw = make_zip({"SKILL.md": SKILL_MD.format(name="normal"), **files})
+        install(client, preview(client, "normal.zip", raw)["token"])
+        (skills / "normal/.env").write_text("local")
+        detail = client.get("/api/skills/detail", params={"name": "normal"}).json()
+        assert {f["path"] for f in detail["files"]} == files.keys()
+        for path, data in files.items():
+            result = client.get("/api/skills/file", params={"name": "normal", "path": path})
+            assert result.json()["content"] == data
+        for fmt in ("zip", "skill.md"):
+            bundle = client.get("/api/skills/export", params={"name": "normal", "format": fmt}).json()
+            pv = preview(client, bundle["filename"], base64.b64decode(bundle["data"]))
+            assert {f["path"] for f in pv["files"]} == files.keys()
+
+    @pytest.mark.parametrize("change", ["missing", "renamed", "new-link"])
+    def test_revalidate_quarantine(self, client, skills, home, change):
+        pv = preview(client, "a.zip", zip_of())
+        root = quarantine_dirs(home)[0] / "invoice-check"
+        if change == "missing":
+            (root / "SKILL.md").unlink()
+        elif change == "renamed":
+            (root / "SKILL.md").write_text(SKILL_MD.format(name="other"))
+        else:
+            (root / "extra").symlink_to(root / "SKILL.md")
+        install(client, pv["token"], status=409)
+        assert not (skills / "invoice-check").exists()
 
     def test_blocked_policy_409(self, client, skills, monkeypatch):
         from tools import skills_guard

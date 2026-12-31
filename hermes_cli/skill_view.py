@@ -103,27 +103,44 @@ def _is_script(path: Path, rel: str) -> bool:
     return False
 
 
-def linked_files(skill_dir: Path) -> list[dict[str, Any]]:
-    """Sorted ``{path, size, script}`` for every file in references/templates/scripts/assets."""
-    out = []
+def _imported_files(skill_dir: Path) -> set[str]:
+    paths = read_imported(skill_dir.parent).get(skill_dir.name, {}).get("files")
+    return {p for p in paths if isinstance(p, str)} if isinstance(paths, list) else set()
+
+
+def linked_paths(skill_dir: Path) -> Iterator[tuple[str, Path]]:
+    imported = _imported_files(skill_dir)
+    paths = imported.copy()
     for sub in LINKED_SUBDIRS:
         base = skill_dir / sub
-        if base.is_symlink() or not base.is_dir():
-            continue
-        for p in _iter_files(base):
-            rel = p.relative_to(skill_dir).as_posix()
-            with suppress(OSError):
-                out.append({"path": rel, "size": p.stat().st_size, "script": _is_script(p, rel)})
-    return sorted(out, key=lambda f: f["path"])
+        if not base.is_symlink() and base.is_dir():
+            paths.update(p.relative_to(skill_dir).as_posix() for p in _iter_files(base))
+    for rel in sorted(paths):
+        if target := resolve_linked_file(skill_dir, rel, imported):
+            yield rel, target
 
 
-def resolve_linked_file(skill_dir: Path, rel: str) -> Optional[Path]:
-    """The real file for a linked-file path, or None (traversal, symlink, dot part, outside subdirs)."""
-    if not rel or rel.startswith("/") or "\\" in rel or "\x00" in rel:
+def linked_files(skill_dir: Path) -> list[dict[str, Any]]:
+    out = []
+    for rel, target in linked_paths(skill_dir):
+        with suppress(OSError):
+            out.append({"path": rel, "size": target.stat().st_size, "script": _is_script(target, rel)})
+    return out
+
+
+def resolve_linked_file(skill_dir: Path, rel: str, imported: Optional[set[str]] = None) -> Optional[Path]:
+    from tools.skill_import import ignored_path, validate_path
+
+    try:
+        validate_path(rel)
+    except ValueError:
+        return None
+    if rel == "SKILL.md" or ignored_path(rel):
         return None
     parts = rel.split("/")
-    if any(p in ("", ".", "..") or p.startswith(".") for p in parts) or parts[0] not in LINKED_SUBDIRS:
-        return None
+    if parts[0] not in LINKED_SUBDIRS or any(p.startswith(".") for p in parts):
+        if rel not in (imported if imported is not None else _imported_files(skill_dir)):
+            return None
     cur = skill_dir
     for part in parts:
         cur = cur / part

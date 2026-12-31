@@ -2,6 +2,7 @@
 
 import json
 import logging
+import re
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Union
@@ -10,11 +11,11 @@ from urllib.parse import quote
 import httpx
 
 from agent.retry_utils import parse_retry_after_seconds
+from tools.skill_import import MAX_BYTES, MAX_FILES, ignored_path, resolve_links, validate_path
 from tools.skills_guard import TRUSTED_REPOS
 from tools.skills_hub_models import (
     SkillBundle, SkillMeta, SkillSource, _cache_metas, _cached_metas, _dedupe_by_trust,
-    _hermes_tags, _matches_query, _parse_frontmatter, _referenced_support_paths, hub,
-    _validate_bundle_rel_path,
+    _hermes_tags, _matches_query, _parse_frontmatter, hub,
 )
 
 logger = logging.getLogger("tools.skills_hub")
@@ -185,22 +186,6 @@ def _skill_file_path(skill_path: str, filename: str = "SKILL.md") -> str:
     return f"{skill_path}/{filename}" if skill_path else filename
 
 
-def _skip_bundle_file(rel_path: str) -> bool:
-    """Dotfiles, bytecode and __pycache__ never ship in a bundle."""
-    base = rel_path.rsplit("/", 1)[-1]
-    return base.startswith(".") or base.endswith(".pyc") or "__pycache__" in rel_path.split("/")
-
-
-def _tree_members(entries: list[dict], prefix: str):
-    """``(rel_path, item_path, is_regular_blob)`` for every git-tree entry under ``prefix``. Symlinks
-    (mode 120000) and non-blobs report ``is_regular_blob=False`` so callers can reject a SKILL.md-linked
-    symlink instead of silently following it."""
-    for item in entries:
-        item_path = item.get("path", "")
-        if item_path.startswith(prefix):
-            yield item_path[len(prefix):], item_path, item.get("type") == "blob" and item.get("mode") != "120000"
-
-
 class GitHubSource(SkillSource):
     """Fetch skills from GitHub repos via the Contents API."""
 
@@ -296,25 +281,20 @@ class GitHubSource(SkillSource):
         # same revision; an unpinned /contents fetch floats to HEAD and can serve bytes newer
         # than the tree the paths were validated against (TOCTOU). Idempotent + cached.
         tree = self._get_repo_tree(repo)
+        if tree is None:
+            logger.warning("Cannot verify skill folder paths without a complete GitHub tree: %s", identifier)
+            return None
         pinned_ref = self._tree_revisions.get(repo)
-        skill_md = self._fetch_file_content(repo, _skill_file_path(skill_dir), ref=pinned_ref)
-        if skill_md is None:
-            return None
-        referenced = _referenced_support_paths(skill_md)
-        if referenced is None:
-            return None
-        files: dict[str, str | bytes] = {"SKILL.md": skill_md}
-        if tree is not None:
-            complete = self._collect_tree_files(repo, skill_dir, tree[1], pinned_ref, referenced, files)
-            if complete is None:
+        try:
+            raw, complete = self._collect_tree_files(repo, skill_dir, tree[1], pinned_ref)
+            if "SKILL.md" not in raw:
                 return None
-            # A bundle with a transiently failed blob fetch must not record the tree sha: the
-            # update check would otherwise see "same revision" and never re-fetch the gap (#101454).
-            revision = (pinned_ref or tree[0]) if complete else ""
-        else:
-            for rel_path in referenced:
-                self._add_support_file(repo, _skill_file_path(skill_dir, rel_path), rel_path, files, rel_path)
-            revision = ""
+            skill_md = raw["SKILL.md"].decode("utf-8")
+        except ValueError as exc:
+            logger.warning("Rejected skill folder %s: %s", identifier, exc)
+            return None
+        files: dict[str, str | bytes] = {**raw, "SKILL.md": skill_md}
+        revision = (pinned_ref or tree[0]) if complete else ""
         url = (f"https://github.com/{repo}/tree/{revision}" + (f"/{skill_path}" if skill_path else "")
                if revision else f"https://github.com/{repo}/{skill_path}")
         return SkillBundle(
@@ -331,57 +311,52 @@ class GitHubSource(SkillSource):
         self._get_repo_tree(repo)  # populates _tree_revisions
         return self._tree_revisions.get(repo, "")
 
-    def _add_support_file(self, repo: str, item_path: str, rel_path: str, files: dict, shown: str, **kw) -> bool:
-        """Fetch one support file into ``files``; a failed fetch warns (naming ``shown``), is skipped, and
-        returns False."""
-        content = self._fetch_file_bytes(repo, item_path, **kw)
-        if content is None:
-            logger.warning("Failed to fetch referenced skill support file; continuing without it: %s", shown)
-            return False
-        files[rel_path] = content
-        return True
-
     def _collect_tree_files(
-        self, repo: str, skill_path: str, entries: list[dict], ref: Optional[str], referenced: set,
-        files: dict[str, str | bytes],
-    ) -> Optional[bool]:
-        """Download the FULL skill directory from the pinned tree into ``files``. Link-driven fetching
-        silently dropped support files under non-canonical dirs (``reference/``, ``agents/``, root
-        LICENSE); everything still goes through quarantine + scan, and the scanner sees MORE this way.
-        Returns None (bundle rejected) on an unsafe path or a SKILL.md-linked path that exists in the
-        tree as a symlink/non-blob — that shape is an escape attempt. A linked path that is simply absent
-        is a dangling link (repo-only dev tool, prose over-match): warn and install without it. Returns
-        False when a blob fetch failed (installed with a gap the next update check must be able to fill).
-        An empty ``skill_path`` is the repo-root skill layout, so the whole repo root is its directory."""
+        self, repo: str, skill_path: str, entries: list[dict], ref: Optional[str],
+    ) -> tuple[dict[str, bytes], bool]:
+        """Read links as git blobs, never via Contents which can follow them outside the skill."""
         prefix = f"{skill_path}/" if skill_path else ""
-        symlinked: set = set()
+        members = {}
+        for item in entries:
+            path = item.get("path", "")
+            if not path.startswith(prefix) or item.get("type") == "tree":
+                continue
+            rel = validate_path(path[len(prefix):])
+            if ignored_path(rel):
+                continue
+            if rel in members or item.get("type") != "blob":
+                raise ValueError(f"Unexpected skill member: {rel}")
+            members[rel] = item
+            if len(members) > MAX_FILES:
+                raise ValueError("Too many files in skill folder")
+        if "SKILL.md" not in members or sum(item.get("size", 0) for item in members.values()) > MAX_BYTES:
+            raise ValueError("Missing SKILL.md or oversized skill folder")
+        files, links = {}, {}
         complete = True
-        for rel_path, item_path, regular in _tree_members(entries, prefix):
-            if not regular:
-                symlinked.add(rel_path)
-                continue
-            if rel_path == "SKILL.md" or _skip_bundle_file(rel_path):
-                continue
-            try:
-                rel_path = _validate_bundle_rel_path(rel_path)
-            except ValueError:
-                logger.warning("Rejected unsafe file path in skill bundle: %s", item_path)
-                return None
-            complete &= self._add_support_file(repo, item_path, rel_path, files, item_path, ref=ref)
-        for rel_path in sorted(referenced):
-            # A SKILL.md-linked support path that isn't in the tree is a dangling link — a repo-only dev
-            # tool, prose over-match, or a file the author forgot to push. Warn and install without it
-            # rather than aborting the whole install (#66760/#90081): the skill body still works, and the
-            # gap is visible in the log. A referenced path that IS in the tree but as a symlink (or any
-            # non-regular entry) stays a hard rejection — that shape is an escape attempt, not a forgotten
-            # file.
-            if rel_path in symlinked:
-                logger.warning("Rejected non-regular referenced file in skill bundle: %s%s", prefix, rel_path)
-                return None
-            if rel_path not in files:
-                logger.warning(
-                    "Referenced skill support file is missing; continuing without it: %s%s", prefix, rel_path)
-        return complete
+        total = 0
+        for rel, item in members.items():
+            if item.get("mode") == "120000":
+                sha = item.get("sha", "")
+                if not re.fullmatch(r"[0-9a-f]{40}", sha):
+                    raise ValueError(f"Missing link blob for {rel}")
+                response = self._github_get(f"{_API}/{repo}/git/blobs/{sha}", headers={
+                    **self.auth.get_headers(), "Accept": "application/vnd.github.raw+json",
+                })
+                if response is None or response.status_code != 200:
+                    raise ValueError(f"Cannot read link blob for {rel}")
+                data = response.content
+                links[rel] = data.decode("utf-8")
+            else:
+                data = self._fetch_file_bytes(repo, item["path"], ref=ref)
+                if data is None:
+                    complete = False
+                    logger.warning("Failed to fetch skill file; continuing without it: %s", item["path"])
+                    continue
+                files[rel] = data
+            total += len(data)
+            if total > MAX_BYTES:
+                raise ValueError("Oversized skill folder")
+        return resolve_links(files, links), complete
 
     def inspect(self, identifier: str) -> Optional[SkillMeta]:
         """Fetch just the SKILL.md metadata for preview."""
@@ -538,7 +513,7 @@ class GitHubSource(SkillSource):
         skill_dirs = []
         for entry in cached[1]:
             path = entry.get("path", "")
-            if entry.get("type") != "blob" or entry.get("mode") == "120000" or not f"/{path}".endswith("/SKILL.md"):
+            if entry.get("type") != "blob" or ignored_path(path) or not f"/{path}".endswith("/SKILL.md"):
                 continue
             if path.endswith(skill_md_suffix) or path == skill_md_suffix[1:]:
                 return f"{repo}/{path[: -len('/SKILL.md')]}"
@@ -557,7 +532,7 @@ class GitHubSource(SkillSource):
             return None
         skill_mds = [
             entry.get("path", "") for entry in tree[1]
-            if entry.get("type") == "blob" and entry.get("mode") != "120000"
+            if entry.get("type") == "blob" and not ignored_path(entry.get("path", ""))
             and (entry.get("path", "") == "SKILL.md" or entry.get("path", "").endswith("/SKILL.md"))
         ]
         return f"{repo}/" if skill_mds == ["SKILL.md"] else None

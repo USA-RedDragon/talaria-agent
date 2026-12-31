@@ -1077,6 +1077,7 @@ tests/tools/test_clarify_gateway.py
 tests/tools/test_clarify_precheck_match.py
 tests/tools/test_clarify_result_background_notice.py
 tests/tools/test_clarify_tool.py
+tests/tools/test_clawhub_zip_stream.py
 tests/tools/test_code_execution.py
 tests/tools/test_code_execution_device_cwd.py
 tests/tools/test_code_execution_modes.py
@@ -1214,11 +1215,15 @@ tests/tools/test_session_search_readonly.py
 tests/tools/test_session_search_recall.py
 tests/tools/test_session_search_worker_store.py
 tests/tools/test_single_query_approval_mode.py
+tests/tools/test_skill_bundle_provenance.py
 tests/tools/test_skill_create_overlap.py
 tests/tools/test_skill_manage_batch.py
 tests/tools/test_skill_manage_schema_diet.py
 tests/tools/test_skill_manager_tool.py
 tests/tools/test_skill_pending_diff_batch.py
+tests/tools/test_skills_hub.py
+tests/tools/test_skills_hub_github_fetch.py
+tests/tools/test_skills_hub_install_isolation.py
 tests/tools/test_skills_tool.py
 tests/tools/test_skills_tool_discovery_cache.py
 tests/tools/test_smart_approval_card_parts.py
