@@ -12,6 +12,7 @@ tests/tools/test_disk_footprint.py
 tests/tools/test_disk_footprint_events.py
 tests/tools/test_disk_footprint_dense.py
 tests/tools/test_disk_footprint_incremental.py
+tests/tools/test_disk_footprint_lane_roots.py
 tests/tools/test_delegate_finish_races_shutdown.py
 tests/hermes_cli/test_auth_codex_quota_probe.py
 tests/hermes_cli/test_config_cache_signature.py

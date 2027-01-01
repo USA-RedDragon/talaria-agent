@@ -170,7 +170,7 @@ def _aligned(previous, before, after):
             continue
         p = new.get("path")
         if not cp._valid_path(p) or p.startswith(cp.VOLUME_PREFIX):
-            continue
+            return None
         if p in previous or p in updates:
             return None
         updates[p] = new
@@ -199,10 +199,12 @@ def _changes(data: dict, old: dict, full: bool) -> tuple[dict, set, set, bool]:
                 continue
             p = entry.get("path")
             if not isinstance(p, str):
+                unique = False
                 continue
             prior_row = previous.get(p)
             if entry is not prior_row and not _same(entry, prior_row):
                 if not cp._valid_path(p) or p.startswith(cp.VOLUME_PREFIX):
+                    unique = False
                     continue
                 dirty.add(p)
             elif full or entry.get("by") in finished:
@@ -450,7 +452,7 @@ class _Lanes:
     entries: tuple
     members: dict
     sums: dict
-    coverage: cp._Coverage
+    coverage: Optional[cp._Coverage]
     mounts: dict
     children: dict
 
@@ -465,10 +467,24 @@ _SUMMARY: dict[str, _Lanes] = {}
 _BUILDS: dict[str, threading.Thread] = {}
 
 
+def _visible(data: dict, cache: Optional[dict], hit: Optional[_Lanes]):
+    if cache and cache.get("unique"):
+        rows = cache["rows"]
+        roots = cache["roots"]
+        before, after = cache["data"]["entries"], data["entries"]
+        updates = {} if before is after else _aligned(rows, before, after)
+        if updates is not None:
+            if updates:
+                rows = rows | updates
+                roots = _roots(rows, cache, updates, set())
+            return tuple(row for path, row in rows.items() if path in roots), None
+    uncovered, coverage = cp._uncovered(data["entries"], hit.coverage if hit is not None else None)
+    return tuple(uncovered), coverage
+
+
 def _build(data: dict, cache: Optional[dict], at: float, hit: Optional[_Lanes]) -> _Lanes:
     chat = str(data.get("chat") or "")
-    uncovered, coverage = cp._uncovered(data["entries"], hit.coverage if hit is not None else None)
-    entries = tuple(uncovered)
+    entries, coverage = _visible(data, cache, hit)
     members: dict[str, list] = {}
     chains: dict[str, list[str]] = {}
     for i, entry in enumerate(entries):
