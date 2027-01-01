@@ -286,6 +286,7 @@ tests/contracts/authority/test_subagent_ledger_contract.py
 tests/contracts/conversation/test_delete_reads_contract.py
 tests/contracts/conversation/test_guarded_delete_contract.py
 tests/contracts/conversation/test_local_lineage_contract.py
+tests/contracts/conversation/test_message_verbs_contract.py
 tests/contracts/conversation/test_search_contract.py
 tests/contracts/conversation/test_session_reads_contract.py
 tests/contracts/conversation/test_sessions.py

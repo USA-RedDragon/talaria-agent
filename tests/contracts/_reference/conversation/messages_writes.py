@@ -24,7 +24,7 @@ from persistence.conversation.messages import (
     UnseenReaction,
 )
 from persistence.core.identity import JsonValue, MessageId, SessionId
-from session_rules.authorship import HIDDEN, SUBAGENT_RESULT, injected, stamp_missing
+from session_rules.authorship import HIDDEN, NOTE, SUBAGENT_RESULT, injected, kind_for_display_kind, stamp_missing
 from session_rules.turns import TYPED_ASK
 
 from . import _turn_policy as policy
@@ -232,7 +232,9 @@ class MessageWritesMixin(MessageBase):
     def append_completion_note(self, session_id: SessionId, admission_id: str, content: str, display_kind: str,
                                metadata: Mapping[str, JsonValue]) -> MessageId:
         scope = self._backend.scope
-        return self._append_detached(scope, session_id, content, display_kind, {**metadata, "completion_admission": admission_id},
+        meta = stamp_missing({"display_metadata": metadata}, injected(kind_for_display_kind(display_kind) or NOTE))
+        stored = {**meta["display_metadata"], "completion_admission": admission_id}
+        return self._append_detached(scope, session_id, content, display_kind, stored,
                                      lambda message: (message.display_metadata or {}).get("completion_admission") == admission_id)
 
     def append_display_only(self, session_id: SessionId, content: str, display_kind: str, metadata: Mapping[str, JsonValue], kind: str) -> MessageId:

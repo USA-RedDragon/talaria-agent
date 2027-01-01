@@ -83,7 +83,8 @@ def test_append_completion_note_is_once_per_admission_over_the_lineage(backend, 
     assert repo.append_completion_note(S, "adm-1", "other text", "other_kind", {}) == note
     row = repo.read_transcript(S)[-1]
     assert (row.id, row.role, row.content, row.display_kind) == (note, "user", "job finished", "completion_note")
-    assert row.display_metadata == {"job": "j", "completion_admission": "adm-1"}
+    assert row.display_metadata == {"job": "j", "completion_admission": "adm-1",
+                                    "authorship": {"by": "hermes", "kind": "note"}}
     # The compression continuation finds the parent's note; a new admission into the closed parent refuses.
     store_a.sessions.end(S, END_REASON_COMPRESSION)
     store_a.sessions.create(NewSession(session_id=CHILD, source="cli", parent_session_id=S))
@@ -172,6 +173,20 @@ def test_conversation_revision_with_lineage_covers_the_compression_ancestors(bac
     merged = store_a.messages.conversation_revision(CHILD, include_lineage=True)
     assert (alone.lineage_ids, alone.active_count, alone.max_active_id) == ((CHILD,), 1, tip)
     assert (merged.lineage_ids, merged.active_count, merged.max_active_id) == ((S, CHILD), 7, max(tip, ids[-1]))
+
+
+def test_user_rows_since_follow_only_visible_compression_history(backend, scope_a):
+    dialogue(backend, scope_a)
+    dialogue(backend, scope_a, OTHER)
+    store = backend.open(scope_a)
+    store.sessions.end(S, END_REASON_COMPRESSION)
+    store.sessions.create(NewSession(session_id=CHILD, source="cli", parent_session_id=S))
+    store.messages.append(CHILD, msg("u3", 4))
+    store.messages.append(CHILD, msg("new request", 10))
+    removed = store.messages.append(CHILD, msg("rewound", 11))
+    store.messages.deactivate_message(CHILD, removed)
+    rows = store.messages.user_rows_since(CHILD, since=ts(2))
+    assert [(r.content, r.timestamp) for r in rows] == [("u2", ts(2)), ("u3", ts(4)), ("new request", ts(10))]
 
 
 def test_read_session_timeline_pages_the_human_prompts(backend, scope_a):
