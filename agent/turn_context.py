@@ -1513,6 +1513,11 @@ def _sanitize_model_for(agent: Any, moa_config: Any) -> Any:
     return _sanitize_model
 
 
+def supports_round_reuse(agent: Any) -> bool:
+    return ((agent.provider == "openai-codex" and agent.api_mode == "codex_responses")
+            or (agent.provider == "openrouter" and agent.api_mode == "chat_completions"))
+
+
 def build_api_messages(
     agent: Any, messages: list[dict[str, Any]], *, current_turn_user_idx: Any,
     ext_prefetch_cache: Any, plugin_user_context: Any, moa_config: Any, active_system_prompt: Any,
@@ -1556,11 +1561,11 @@ def build_api_messages(
     cache = getattr(agent, "_codex_round_cache", None)
     if type(cache) is not dict:
         cache_event("history.bypass_disabled")
-    elif agent.provider != "openai-codex" or agent.api_mode != "codex_responses":
+    elif not supports_round_reuse(agent):
         cache_event("history.bypass_route")
     elif len(canonical_messages) < 8:
         cache_event("history.bypass_short")
-    elif moa_config or agent._should_sanitize_tool_calls():
+    elif moa_config or agent._should_sanitize_tool_calls() != (agent.api_mode == "chat_completions"):
         cache_event("history.bypass_transform")
     elif ((ext_prefetch_cache or plugin_user_context)
           and not (isinstance(current_turn_message, dict) and extract_api_content_sidecar(current_turn_message))):
@@ -1568,8 +1573,13 @@ def build_api_messages(
     else:
         from agent.codex_round import RequestPrefix
 
-        key = (agent.session_id, agent.model, agent.base_url, agent._reasoning_replay_route(),
-               collapse_enabled(agent), len(replayed_prefix))
+        signatures = None
+        if agent.api_mode == "chat_completions":
+            from agent.transports.chat_completions import _model_consumes_thought_signature
+
+            signatures = _model_consumes_thought_signature(agent.model, agent.base_url, agent.provider)
+        key = (agent.session_id, agent.provider, agent.model, agent.base_url, agent._reasoning_replay_route(),
+               signatures, collapse_enabled(agent), len(replayed_prefix))
         prefix = RequestPrefix(cache, "history", key, canonical_messages[:-1])
         api_messages = prefix.copy_output()
     pending = prefix.tail + canonical_messages[-1:] if prefix is not None else canonical_messages

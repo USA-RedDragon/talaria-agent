@@ -168,6 +168,7 @@ tests/agent/test_ollama_served_context.py
 tests/agent/test_ollama_served_window_any_host.py
 tests/agent/test_onboarding.py
 tests/agent/test_openrouter_response_cache.py
+tests/agent/test_openrouter_round.py
 tests/agent/test_outer_error_retry_bound.py
 tests/agent/test_phantom_tool_references.py
 tests/agent/test_pinned_rules.py

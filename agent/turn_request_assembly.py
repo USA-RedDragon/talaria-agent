@@ -17,7 +17,7 @@ from agent.phase_cpu import phase_function, stage
 from agent.message_sanitization import _clean_codex_prefix, _sanitize_messages_surrogates
 from agent.usage_anchor import anchored_context_tokens
 from agent.prompt_caching import build_prompt_cache_plan, effective_cache_ttl
-from agent.turn_context import build_api_messages
+from agent.turn_context import build_api_messages, supports_round_reuse
 from agent.turn_empty_response import add_empty_response_retry_hint
 
 logger = logging.getLogger("agent.conversation_loop")
@@ -269,8 +269,7 @@ def assemble_api_request(
     stage("estimate")
     cache = getattr(agent, "_codex_round_cache", None)
     charge_stale = _agent_stale_thinking_on_wire(agent)
-    if (type(cache) is dict and agent.api_mode == "codex_responses" and agent.provider == "openai-codex"
-            and len(api_messages) >= 8):
+    if type(cache) is dict and supports_round_reuse(agent) and len(api_messages) >= 8:
         from agent.codex_round import estimate_messages
 
         approx_tokens = estimate_messages(cache, api_messages, charge_stale_thinking=charge_stale)
