@@ -98,14 +98,15 @@ def test_running_runner_parks_even_when_the_judge_says_continue(hermes_home):
 def test_running_delegations_park_until_one_reports(hermes_home):
     mgr = goals.GoalManager(SID)
     mgr.set("close the frame gap")
-    d = _turn(mgr, "Waiting on the two lanes.", tools=False, delegations=2)
+    d = _turn(mgr, "Waiting on the two lanes.", tools=False, delegations=2, verdict="wait",
+              extras={"delegations": True})
     assert not d["should_continue"] and mgr.state.waiting_on_delegations == 2
     for _ in range(3):
         assert not _turn(mgr, "Waiting on the two lanes.", tools=False, delegations=2)["should_continue"]
     assert mgr.state.status == "active"
     # One lane reported: the barrier lifts at once and the judge runs again.
     lifted = _turn(mgr, "Lane A reported.", tools=True, delegations=1)
-    assert lifted["_judged"]
+    assert lifted["_judged"] and lifted["should_continue"]
 
 
 def test_same_judge_reason_with_running_work_never_pauses(hermes_home):
@@ -168,7 +169,8 @@ def test_delegation_park_has_no_timer(hermes_home):
     mgr = goals.GoalManager(SID)
     mgr.set("close the frame gap")
     start = 2_000_000.0
-    assert not _turn(mgr, "Dispatched two lanes.", tools=True, delegations=2, now=start)["should_continue"]
+    assert not _turn(mgr, "Dispatched two lanes.", tools=True, delegations=2, now=start,
+                     verdict="wait", extras={"delegations": True})["should_continue"]
     assert mgr.state.waiting_until == 0.0 and mgr.state.waiting_on_delegations == 2
     late = _turn(mgr, "Still waiting on the lanes.", tools=False, delegations=2, now=start + 5 * 3600)
     assert not late["should_continue"] and not late["_judged"]

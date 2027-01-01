@@ -147,7 +147,8 @@ async def test_fifo_enqueued_continuation_is_drained_without_new_user_message():
 
 
 @pytest.mark.asyncio
-async def test_runner_goal_hook_enqueues_into_the_key_the_adapter_drains(hermes_home):
+@pytest.mark.parametrize("child_running", [False, True])
+async def test_runner_goal_hook_enqueues_into_the_key_the_adapter_drains(hermes_home, monkeypatch, child_running):
     """_post_turn_goal_continuation resolves the FIFO key via
     _session_key_for_source; the adapter drain uses build_session_key on the
     event source. These must agree or the continuation is orphaned under a
@@ -184,7 +185,13 @@ async def test_runner_goal_hook_enqueues_into_the_key_the_adapter_drains(hermes_
     adapter = _DrainProbeAdapter()
     runner.adapters = {Platform.SLACK: adapter}
 
-    GoalManager(session_entry.session_id).set("ship it")
+    from tools import async_delegation
+
+    goal = "Write A separately from the subagent doing B" if child_running else "ship it"
+    GoalManager(session_entry.session_id).set(goal)
+    if child_running:
+        monkeypatch.setattr(async_delegation, "_records", {
+            "child": {"parent_session_id": session_entry.session_id, "status": "running", "goal": "do B"}})
     with patch(
         "hermes_cli.goals.judge_goal",
         return_value=("continue", "still needs work", False, None, False),
@@ -201,3 +208,16 @@ async def test_runner_goal_hook_enqueues_into_the_key_the_adapter_drains(hermes_
         f"drains: pending keys={list(adapter._pending_messages)} "
         f"expected={adapter_key}"
     )
+    if child_running:
+        completed = asyncio.Event()
+
+        async def work(event):
+            assert goal in event.text and "Do not poll" in event.text
+            assert async_delegation.has_live_for_session(parent_session_id=session_entry.session_id)
+            (hermes_home / "A").write_text("parent result")
+            completed.set()
+            return "A is ready"
+
+        adapter.set_message_handler(work)
+        await adapter._process_message_background(adapter._pending_messages.pop(adapter_key), adapter_key)
+        assert completed.is_set() and (hermes_home / "A").read_text() == "parent result"

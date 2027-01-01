@@ -92,6 +92,10 @@ class MessageReadsMixin(MessageBase):
         page = _page(chosen, limit=request.limit, offset=request.offset, latest=request.latest)
         return tuple(row.as_transcript_row(sid) for sid, row in page)
 
+    def user_rows_since(self, session_id: SessionId, *, since: float) -> tuple[TranscriptRow, ...]:
+        request = TranscriptRead(view=TranscriptView.DISPLAY, include_lineage=True)
+        return tuple(row for row in self.read_transcript(session_id, request) if row.role == "user" and row.timestamp >= since)
+
     def active_message_ids(self, session_id: SessionId) -> tuple[MessageId, ...]:
         scope = self._backend.scope
         transcript = self._transcript(scope, session_id)

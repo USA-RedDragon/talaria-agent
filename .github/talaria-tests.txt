@@ -770,7 +770,9 @@ tests/hermes_cli/test_gmi_provider.py
 tests/hermes_cli/test_goal_dispatch.py
 tests/hermes_cli/test_goal_gates.py
 tests/hermes_cli/test_goal_judge_delegations.py
+tests/hermes_cli/test_goal_parent_work.py
 tests/hermes_cli/test_goal_plan_gate.py
+tests/hermes_cli/test_goal_running_work_and_idle.py
 tests/hermes_cli/test_goal_steering.py
 tests/hermes_cli/test_goal_uncapped.py
 tests/hermes_cli/test_goals.py

@@ -1586,6 +1586,15 @@ def get_messages(holder: StoreHolder, session_id: str, include_inactive: bool = 
     return [_row_to_message_dict(holder, row, warn_context="get_messages", summary_flag=True) for row in rows]
 
 
+def get_user_rows_since(holder: StoreHolder, session_id: str, since: float) -> list[dict[str, Any]]:
+    ids = _resume_lineage_ids(holder, session_id)
+    rows = holder._read_all(
+        f"SELECT * FROM messages WHERE session_id IN ({_placeholders(ids)}) AND role = 'user' AND timestamp >= ? ORDER BY id",
+        [*ids, since])
+    return [_row_to_message_dict(holder, row, warn_context="user rows", summary_flag=True)
+            for row in _dedupe_display_generations(holder, rows, drop_removed=True)]
+
+
 def find_pr_url_messages(holder: StoreHolder, session_ids: list[str]) -> list[dict[str, Any]]:
     """Tool results containing ``/pull/``: a deliberately loose scan, oldest-first so the caller takes the last."""
     ids = [s for s in session_ids if s]

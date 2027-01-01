@@ -1095,6 +1095,10 @@ class MessageRepository(Protocol):
         """The stored rows ``request`` selects, chronological; ``DISPLAY`` pages logical messages (one per display identity, the live row preferred, then the newest)."""
         ...
 
+    def user_rows_since(self, session_id: SessionId, *, since: float) -> tuple[TranscriptRow, ...]:
+        """User-role display rows at or after ``since`` across the resume lineage, including machinery rows."""
+        ...
+
     def active_message_ids(self, session_id: SessionId) -> tuple[MessageId, ...]:
         """The session's active row ids in order."""
         ...

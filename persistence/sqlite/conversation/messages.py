@@ -41,7 +41,7 @@ from ._store.messages import (
     _row_to_message_dict, _stamp_tool_call_uids, append_message, append_messages_batch, archive_and_compact, assert_resume_safe,
     clear_messages, conversation_revision, deactivate_message, deactivate_messages_by_display_kind, display_message_count,
     find_pr_url_messages, get_active_message_ids, get_active_message_watermark, get_message_role, get_messages,
-    get_messages_around, get_messages_as_conversation, get_resume_conversations, has_gateway_input_owner,
+    get_messages_around, get_messages_as_conversation, get_resume_conversations, get_user_rows_since, has_gateway_input_owner,
     has_platform_message_id, latest_compression_handoff_id, latest_conversation_boundary, latest_conversation_role, latest_message_row_id,
     message_count, purge_stale_tool_call_markers, replace_messages, resolve_active_row_id,
     set_latest_matching_message_display_kind, set_message_reaction, set_user_message_content, take_unseen_reactions,
@@ -510,6 +510,11 @@ class SQLiteMessageRepository:
                 latest=request.latest, after_id=None if request.after_id is None else int(request.after_id),
                 include_ancestors=request.include_lineage)
         return tuple(_transcript_row(row) for row in rows)
+
+    def user_rows_since(self, session_id: SessionId, *, since: float) -> tuple[TranscriptRow, ...]:
+        holder = self._store.holder()
+        with _refusals(holder, session_id):
+            return tuple(_transcript_row(row) for row in get_user_rows_since(holder, session_id, since))
 
     def active_message_ids(self, session_id: SessionId) -> tuple[MessageId, ...]:
         holder = self._store.holder()
