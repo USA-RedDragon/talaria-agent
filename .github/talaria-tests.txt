@@ -1063,6 +1063,7 @@ tests/tools/test_approval_own_provenance.py
 tests/tools/test_approval_plugin_hooks.py
 tests/tools/test_approval_provenance.py
 tests/tools/test_approval_revoke_listeners.py
+tests/tools/test_approval_boundary_scan.py
 tests/tools/test_approval_scan_budget_prompt.py
 tests/tools/test_approval_scan_fallback_coverage.py
 tests/tools/test_approval_scan_incomplete_human_only.py

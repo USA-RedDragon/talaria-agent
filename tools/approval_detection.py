@@ -1135,7 +1135,7 @@ def _shell_segment_tokens(segment: str, start: int) -> list[str] | None:
 def _iter_top_level_shell_segments(command: str):
     """Yield top-level command segments in one left-to-right pass."""
     start = 0
-    for kind, i, j, quote in _scan_shell(command, comments=True):
+    for kind, i, j, quote in _scan_shell(command, comments=True, boundaries_only=True):
         if kind == "comment" or (kind == "char" and quote is None and command[i] in ";&|\n"):
             if start < i:
                 yield command[start:i]
@@ -1420,7 +1420,7 @@ def _iter_shell_command_starts(command: str):
     def scan(start: int, end: int) -> None:
         skip = -1
         for kind, i, j, quote in _scan_shell(command, start, end, subst="uq", stop_unterminated=True,
-                                            comments=True):
+                                            comments=True, boundaries_only=True):
             if kind == "subst":
                 # Record a nested $(...)/backtick command start and scan its body.
                 inner = i + (1 if command[i] == "`" else 2)

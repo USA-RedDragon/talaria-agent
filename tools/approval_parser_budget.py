@@ -219,9 +219,12 @@ def substitution_depth(command: str) -> int:
     return deepest
 
 
+_BOUNDARY_SYNTAX = re.compile(r"""[\\'"$`#(;\n{&|]""")
+
+
 def _scan_shell(text: str, start: int = 0, end: int | None = None, *, subst: str = "",
                 brace: bool = False, stop_unterminated: bool = False, naive_backtick: bool = False,
-                comments: bool = False):
+                comments: bool = False, boundaries_only: bool = False):
     """Yield ``(kind, i, j, quote)`` lexical steps over ``text[start:end]`` without expanding.
 
     The single quote/escape state machine behind every detection scanner. ``kind`` is ``"char"``
@@ -233,12 +236,22 @@ def _scan_shell(text: str, start: int = 0, end: int | None = None, *, subst: str
     adds unquoted ``${...}``. An unterminated substitution falls through as plain chars unless
     *stop_unterminated*, which yields ``("subst", i, None, quote)`` and ends the scan (the caller
     descends to *end* itself). *naive_backtick* closes a backtick at the next backtick even if
-    escaped (the quoted-prose masker's historical behavior)."""
+    escaped (the quoted-prose masker's historical behavior). With *boundaries_only*, charge but do not emit
+    ordinary characters that cannot affect command starts or top-level segment boundaries."""
     n = len(text) if end is None else end
     quote: str | None = None
     i = start
     budget = active()
     while i < n:
+        if boundaries_only:
+            stop = n if budget is None else min(n, i + budget.remaining + 1)
+            match = _BOUNDARY_SYNTAX.search(text, i, stop)
+            boundary = match.start() if match else stop
+            if budget is not None:
+                budget.spend(boundary - i)
+            if boundary == n:
+                break
+            i = boundary
         if budget is not None:  # one unit per lexed char; inline, this loop is the hot path
             budget.remaining -= 1
             if budget.remaining < 0:
