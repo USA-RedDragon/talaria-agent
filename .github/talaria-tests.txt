@@ -1100,8 +1100,10 @@ tests/tools/test_connectors_catalog.py
 tests/tools/test_connectors_tool.py
 tests/tools/test_created_paths.py
 tests/tools/test_created_paths_approval.py
+tests/tools/test_created_paths_edit_parity.py
 tests/tools/created_paths/test_covered_puts.py
 tests/tools/created_paths/test_legacy_rollout.py
+tests/tools/created_paths/test_listing_put.py
 tests/tools/created_paths/test_packed_base.py
 tests/tools/created_paths/test_stat_transport.py
 tests/tools/test_created_paths_no_leak.py

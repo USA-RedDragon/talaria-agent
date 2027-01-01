@@ -81,6 +81,9 @@ def test_journaled_edits_match_a_full_rewrite(tmp_path, monkeypatch, seed):
         else:
             cp.mark_running(agent)
         live = cp.load("chat")
+        assert json.dumps(cp.load_listing("chat"), default=dict) == json.dumps(
+            cp._Ledger(None, live).listing, default=dict
+        ), step
         for who in ["chat", *SUBS]:
             assert cp.pending(_agent(who), run=None) == _old_pending(_agent(who), live), (step, who)
         if step % 7 == 0:
