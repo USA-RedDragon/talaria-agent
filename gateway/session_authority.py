@@ -23,6 +23,7 @@ from gateway.session_contract import (
 )
 from gateway.session_events import SessionEvents, async_locked
 from gateway.session_pending_controls import PendingControls
+from gateway.session_registry import SessionRegistry
 from gateway.session_persistence import authority_persistence
 from gateway.session_producer_lifecycle import drop_producer_turn, mark_producer_admission
 from hermes_cli.observability.shared_metrics_busy import busy_row_settled
@@ -61,7 +62,7 @@ class LiveSession:
     source: object
     route: str
     task: asyncio.Task | None = None
-    subscribers: dict = field(default_factory=dict)
+    subscribers: SessionRegistry = field(default_factory=SessionRegistry)
     event_stream: SessionEvents = field(default_factory=SessionEvents)
     controls: PendingControls = field(init=False)
     # The messaging ingress tells the platform user once per pause episode (unknown head,
@@ -171,7 +172,9 @@ class SessionAuthority:
         self.instance_id = instance_id
         self.persistence = persistence
         self.epoch = epoch
-        self.sessions = {}
+        self.sessions = SessionRegistry()
+        self._managed_workers = SessionRegistry()
+        self._cron_cancellations = SessionRegistry()
         self.waiters = {}
         self.events = {}
         self.native_waiters = set()

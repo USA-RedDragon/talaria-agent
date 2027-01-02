@@ -585,6 +585,7 @@ tests/gateway/test_session_list_scale.py
 tests/gateway/test_session_live_model_swap_boundaries.py
 tests/gateway/test_session_live_swap_resume_model.py
 tests/gateway/test_session_local_mcp_refreeze.py
+tests/gateway/test_session_registry_snapshot.py
 tests/gateway/test_session_lock_health.py
 tests/gateway/test_session_mutation_compress.py
 tests/gateway/test_session_mutation_compress_managed.py

@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from gateway.session_registry import SessionRegistry
 from hermes_constants import get_hermes_home, get_hermes_home_override, hermes_home_key
 from persistence.core.errors import AuthorityRefusal
 
@@ -26,7 +27,7 @@ class SessionAuthorities:
 
     def __init__(self, launch_home, *, multiplexed=False):
         self.launch_key = hermes_home_key(launch_home)
-        self._by_key: dict[str, object] = {}
+        self._by_key = SessionRegistry()
         self._names: dict[str, str | None] = {}
         # One event per slot reserved by ``add(home, None)`` while its authority is being built: set
         # when ``replace`` fills the slot or ``remove`` drops it (the build failed).
