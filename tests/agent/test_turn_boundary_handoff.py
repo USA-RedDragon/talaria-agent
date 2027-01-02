@@ -121,7 +121,12 @@ def _carry_blocked_digests(root):
     agent.compression_enabled = agent.compression_in_place = agent._compression_feasibility_checked = True
     compressor = agent.context_compressor
     compressor.bind_session_state(db, "s1", persistence=db)
-    both_started = threading.Barrier(2, action=lambda: _carry_child(agent), timeout=5)
+
+    def carry():
+        print("digests ready", flush=True)
+        _carry_child(agent)
+
+    both_started = threading.Barrier(2, action=carry, timeout=5)
 
     def blocked(*args, **kwargs):
         both_started.wait()
@@ -149,11 +154,30 @@ def test_carried_child_process_exits_with_blocked_digests(tmp_path):
     script = ("from pathlib import Path; import sys; "
               "from tests.agent.test_turn_boundary_handoff import _carry_blocked_digests; "
               "_carry_blocked_digests(Path(sys.argv[1]))")
-    try:
-        result = subprocess.run([sys.executable, "-c", script, str(tmp_path)], capture_output=True, timeout=12, check=True)
-    except subprocess.TimeoutExpired as exc:
-        pytest.fail(f"process stuck after boundary: {b'handed off' in (exc.stdout or b'')}")
-    assert b"handed off" in result.stdout
+    ready = threading.Event()
+    output = []
+
+    def read(stream):
+        for line in stream:
+            output.append(line)
+            if b"digests ready" in line:
+                ready.set()
+        ready.set()
+
+    with subprocess.Popen([sys.executable, "-c", script, str(tmp_path)], stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT) as child:
+        reader = threading.Thread(target=read, args=(child.stdout,), daemon=True)
+        reader.start()
+        try:
+            assert ready.wait(60), "child did not reach the digest barrier"
+            child.wait(timeout=12)
+        except subprocess.TimeoutExpired:
+            pytest.fail(f"process stuck after boundary: {b'handed off' in b''.join(output)}")
+        finally:
+            child.kill()
+            reader.join(timeout=5)
+    log = b''.join(output)
+    assert child.returncode == 0 and b"digests ready" in log and b"handed off" in log, log
     rows = _rows(tmp_path)
     assert len(rows) == 21 and rows[-1]["content"] == "search something"
 
