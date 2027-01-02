@@ -61,6 +61,10 @@ if "--picker" in sys.argv:
             authority.persistence.sessions.end(ref.session_id, "cli_exit")
     authority.persistence.close()
 store.close_all_db_handles()
+if "--acceptance" in sys.argv:
+    import acceptance
+
+    acceptance.seed()
 
 if "--picker" in sys.argv and "--big-parent" not in sys.argv:
     import sqlite3

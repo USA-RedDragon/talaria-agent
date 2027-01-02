@@ -32,6 +32,9 @@ def frames(kind, lane, turn, name, args, extra=()):
     text = _words(rng, 120)
     arguments = list(_arguments(args, rng)) if name is not None else []
     others = [(n, list(_arguments(a, rng))) for n, a in extra]
+    if kind == "openrouter":
+        yield from _router(key, thinking, text, name, arguments, others)
+        return
     if kind == "codex":
         events = _codex(key, thinking, text, name, arguments, others)
     elif kind == "claude":
@@ -191,3 +194,45 @@ def _claude(key, thinking, text, name, arguments, others):
         usage=dict(output_tokens=350),
     )
     yield dict(type="message_stop")
+
+
+def _router(key, thinking, text, name, arguments, others):
+    def packet(delta, finish=None):
+        obj = dict(
+            id=f"chatcmpl-{key}",
+            object="chat.completion.chunk",
+            created=1700000000,
+            model="deepseek/deepseek-v3.2",
+            choices=[dict(index=0, delta=delta, finish_reason=finish)],
+        )
+        if finish:
+            obj["usage"] = dict(
+                prompt_tokens=2048, completion_tokens=350, total_tokens=2398
+            )
+        return f"data: {json.dumps(obj)}\n\n".encode()
+
+    yield packet(dict(role="assistant"))
+    for chunk in thinking:
+        yield packet(dict(reasoning=chunk))
+    for chunk in text:
+        yield packet(dict(content=chunk))
+    for idx, (tool, pieces) in enumerate([(name, arguments), *others]):
+        uid = "call_" + ("extra_" if idx else "") + key
+        yield packet(
+            dict(
+                tool_calls=[
+                    dict(
+                        index=idx,
+                        id=uid,
+                        type="function",
+                        function=dict(name=tool, arguments=""),
+                    )
+                ]
+            )
+        )
+        for chunk in pieces:
+            yield packet(
+                dict(tool_calls=[dict(index=idx, function=dict(arguments=chunk))])
+            )
+    yield packet({}, "tool_calls")
+    yield b"data: [DONE]\n\n"

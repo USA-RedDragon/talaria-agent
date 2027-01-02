@@ -1,5 +1,6 @@
 import asyncio
 import aiohttp
+import acceptance
 import device as wire
 import tool_mix
 from collections import Counter
@@ -33,6 +34,7 @@ def log(*args):
     print(*args, file=sys.stderr, flush=True)
 
 
+ACCEPT = "--acceptance" in sys.argv
 INBOUND = "--inbound" in sys.argv
 MIX = "--tool-mix" in sys.argv
 
@@ -112,6 +114,8 @@ def setup():
         HERMES_HOME=str(HOME),
         PYTHONPATH="/fixture/observe:/app",
         LOAD40_OBSERVE="1",
+        LOAD40_ACCEPTANCE="1" if ACCEPT else "",
+        **({"OPENROUTER_API_KEY": "local"} if ACCEPT else {}),
         LOAD40_SHORT_PHASES="1" if PILOT and CHECKPOINT else "",
         OPENAI_API_KEY="local",
         ANTHROPIC_API_KEY="local",
@@ -122,7 +126,20 @@ def setup():
 
 
 async def rpc(viewer, method, **params):
-    result = await viewer.rpc(method, **params)
+    if ACCEPT and method == "session.list" and start and CLOCK() < start + WARM:
+        before = CLOCK(), busy_sample()
+        try:
+            result = await viewer.rpc(method, **params)
+        except TimeoutError:
+            import warm_trace
+
+            log(
+                "warm-timeout",
+                json.dumps(warm_trace.dump(before, (CLOCK(), busy_sample()))),
+            )
+            raise
+    else:
+        result = await viewer.rpc(method, **params)
     if "code" in result:
         raise RuntimeError((method, result))
     return result
@@ -159,6 +176,8 @@ async def exercise(proc, desc):
                 + (["skills"] if MIX else []),
             )
         )["session_id"]
+        if ACCEPT:
+            Path("/work/initialize").touch()
         if BIG:
             await asyncio.to_thread(
                 subprocess.run,
@@ -176,11 +195,14 @@ async def exercise(proc, desc):
                     )
                 ]
             assert len(ids) == 1024
-            for j in range(0, len(ids), 4):
+            # Concurrent first adoption can resize the authority session map
+            # while another preflight checks source authorization.
+            width = 1 if ACCEPT else 4
+            for j in range(0, len(ids), width):
                 await asyncio.gather(
                     *(
                         rpc(viewers[0], "session.info", session_id=k)
-                        for k in ids[j : j + 4]
+                        for k in ids[j : j + width]
                     )
                 )
             log("adopted", len(ids))
@@ -190,6 +212,9 @@ async def exercise(proc, desc):
         for viewer in viewers:
             resume = await rpc(viewer, "session.resume", session_id=sid)
             assert resume["subscription_id"]
+        if ACCEPT:
+            await acceptance.wait("ready-ledgers", 180)
+            log("prepared", shutil.disk_usage("/work"))
         log("ready", proc.pid, sid)
         await rpc(
             viewers[0],
@@ -258,7 +283,7 @@ async def serve_providers(server, env):
             "-subj",
             "/CN=load40",
             "-addext",
-            "subjectAltName=DNS:chatgpt.com,DNS:api.anthropic.com",
+            "subjectAltName=DNS:chatgpt.com,DNS:api.anthropic.com,DNS:openrouter.ai",
             "-keyout",
             key,
             "-out",
@@ -295,9 +320,26 @@ async def main():
         [sys.executable, "/fixture/seed.py", *sys.argv[3:]],
         env=dict(os.environ, HERMES_HOME=str(HOME)),
         check=True,
-        timeout=120 if PICKER else 45,
+        timeout=260 if ACCEPT else 120 if PICKER else 45,
     )
     app = web.Application(client_max_size=32 << 20)
+    if ACCEPT:
+
+        async def catalog(request):
+            assert request.secure and request.host == "openrouter.ai"
+            return web.json_response(
+                {
+                    "data": [
+                        dict(
+                            id="deepseek/deepseek-v3.2",
+                            context_length=163840,
+                            top_provider=dict(max_completion_tokens=65536),
+                        )
+                    ]
+                }
+            )
+
+        app.router.add_get("/api/v1/models", catalog)
     app.router.add_post("/{path:.*}", model)
     server = web.AppRunner(
         app, handler_cancellation=True, shutdown_timeout=0.1, auto_decompress=not LIVE
@@ -316,13 +358,15 @@ async def main():
             HOME / "logs/gateway.log",
         ):
             if path.exists():
-                log(path, path.read_text(errors="replace")[-2200:])
+                log(path, path.read_text(errors="replace")[-12000:])
         raise
     finally:
         await server.cleanup()
 
 
-LANES = 40
+LANES = 20 if "--control-20" in sys.argv else 40
+assert LANES == 40 or ACCEPT
+
 LIVE = "--live-providers" in sys.argv
 assert not LIVE or "--plugins" in sys.argv
 COALESCE = "--coalesce" in sys.argv
@@ -330,6 +374,7 @@ assert not COALESCE or LIVE
 RESUME = "--child-history" in sys.argv
 assert not RESUME or (LIVE and "--checkpoint" in sys.argv)
 CHECKPOINT = "--checkpoint" in sys.argv
+assert not ACCEPT or (INBOUND and MIX and RESUME and COALESCE and "--busy" in sys.argv)
 BIG = "--big-parent" in sys.argv
 FINISHED = "--finished" in sys.argv
 assert not FINISHED or BIG
@@ -441,18 +486,31 @@ async def model(request):
             raw = gzip.decompress(raw)
         data = json.loads(raw)
         kind = "codex" if request.path.endswith("/responses") else "claude"
+        if request.path.endswith("/chat/completions"):
+            kind = "openrouter"
         if not ("input" in data or "messages" in data):
             log(request.path, list(data))
             raise ValueError("unexpected request")
         messages = data.get("input", data.get("messages"))
-        goal = re.search(r"LOAD40_LANE_(\d+)", str(messages[0:1]))
+        goal = re.search(
+            r"LOAD40_LANE_(\d+)",
+            str(messages[:5] if kind == "openrouter" else messages[:1]),
+        )
         lane = int(goal[1]) if goal else -1
         turn = turns[lane]
 
         assert data.get("stream") and (
-            request.path.endswith("/messages") or kind == "codex"
+            request.path.endswith("/messages") or kind in ("codex", "openrouter")
         ), request.path
-        assert lane >= 0 or turn <= 2, (lane, turn)
+        assert lane >= 0 or turn <= 2, (
+            lane,
+            turn,
+            request.path,
+            len(raw),
+            data.get("model"),
+            len(messages),
+            str(messages[:1])[:150],
+        )
         if BIG and lane == -1 and not turn:
             log("parent messages", len(messages), len(raw))
             assert b"Checked sample 55062" in raw
@@ -463,7 +521,13 @@ async def model(request):
                     lane,
                     request.path,
                 )
-                if lane % 10 == 5:
+                if ACCEPT and lane % 5 in (1, 3):
+                    assert (
+                        request.host == "openrouter.ai"
+                        and request.path == "/api/v1/chat/completions"
+                        and kind == "openrouter"
+                    ), (request.host, request.path, kind)
+                elif lane % 10 == 5 and (not ACCEPT or lane < 30):
                     assert (
                         request.host == "api.anthropic.com"
                         and request.path == "/v1/messages"
@@ -497,9 +561,16 @@ async def model(request):
                 expected = (
                     f"toolu_claude_{lane}_{turn - 1}"
                     if kind == "claude"
-                    else f"call_codex_{lane}_{turn - 1}"
+                    else f"call_{kind}_{lane}_{turn - 1}"
                 )
-                assert expected in str(last), (lane, turn, str(last)[:200])
+                assert expected in str(last), (
+                    lane,
+                    turn,
+                    kind,
+                    CLOCK(),
+                    str(last)[-300:],
+                    [s for s in sent if s[1] == lane][-3:],
+                )
                 if MIX:
                     for idx, (tool, _) in enumerate(tool_mix.calls(lane, turn - 1)):
                         key = f"{kind}_{lane}_{turn - 1}"
@@ -514,7 +585,9 @@ async def model(request):
                 if CHECKPOINT:
                     seed_checkpoints()
                 start = CLOCK() + (5 if PILOT else 12)
-                log("40 at barrier", start)
+                log(LANES, "at barrier", start)
+                if ACCEPT:
+                    acceptance.publish("edge", [start, WARM, DURATION])
                 barrier.set()
         name, args = call(lane, turn)
         response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
@@ -533,7 +606,13 @@ async def model(request):
         packets = list(frames(kind, lane, turn, name, args, extra))
         if lane >= 0:
             await barrier.wait()
-            due = start + turn * PERIOD + 1 + lane * (PERIOD - 2) / 39
+            margin = 3 if ACCEPT and not PILOT else 1
+            due = (
+                start
+                + turn * PERIOD
+                + margin
+                + lane * (PERIOD - 2 * margin) / (LANES - 1)
+            )
             writes = (
                 codex_writes(packets)
                 if COALESCE and kind == "codex"
@@ -1000,6 +1079,7 @@ def report(pid, sid, samples):
         rss_mib_1k_tools=slope * DURATION * 1000 / len(tools),
         rss_mib_1k_models=slope * DURATION * 1000 / len(models),
         gen2=len(pauses),
+        pauses_s=pauses,
         gen2_ms=sum(pauses) * 1000,
         stalls_gt_1s=stalls,
         phase=phases(),
@@ -1029,7 +1109,7 @@ async def poll_inbound(viewer, origin):
 
 
 async def workload(group, proc, viewers, sid, resume, origin):
-    await asyncio.wait_for(barrier.wait(), 75)
+    await asyncio.wait_for(barrier.wait(), 150 if ACCEPT else 75)
     watchers = [
         group.create_task(monitor(v, sid, resume["replay_epoch"], i))
         for i, v in enumerate(viewers)
@@ -1038,6 +1118,8 @@ async def workload(group, proc, viewers, sid, resume, origin):
         watchers.append(group.create_task(poll_inbound(viewers[0], origin)))
     if PICKER:
         watchers.append(group.create_task(picker(viewers[0])))
+    if ACCEPT:
+        census = acceptance.Census(proc.pid, sid, LANES)
     samples = []
     publications = {}
     busy_edges = []
@@ -1048,6 +1130,8 @@ async def workload(group, proc, viewers, sid, resume, origin):
             busy_edges.append(busy_sample())
         if i >= WARM:
             samples.append(sample(proc.pid))
+            if ACCEPT and i < WARM + DURATION:
+                census.sample()
         if i % 60 == 0:
             if counters and (publication := phases()):
                 publications[publication["generated"]] = publication["raw_window"]
@@ -1064,7 +1148,31 @@ async def workload(group, proc, viewers, sid, resume, origin):
     if INBOUND:
         traffic = wire.counts(start + WARM, start + WARM + DURATION)
         log("traffic", traffic)
-    result = report(proc.pid, sid, samples)
+    if ACCEPT:
+        observations = await census.results(samples, WARM, DURATION)
+        # Preserve the actual window even when a subsequent workload assertion fails.
+        observations.update(
+            sent=sent,
+            accepted=accepted,
+            start=start,
+            trace=Path("/work/trace").read_text().splitlines(),
+        )
+        log(
+            "observed",
+            len(sent),
+            len(accepted),
+            min(r[1] for r in census.rows),
+            mcpu(samples[0], samples[-1]),
+        )
+    try:
+        result = report(proc.pid, sid, samples)
+    except Exception:
+        if ACCEPT:
+            print(json.dumps({"failed_validation": True, "acceptance": observations}))
+        raise
+    if ACCEPT:
+        result["acceptance"] = observations
+        log("finished", shutil.disk_usage("/work"))
     if INBOUND:
         result["device_counts"] = traffic
         result["device_events"] = [
@@ -1109,7 +1217,13 @@ async def workload(group, proc, viewers, sid, resume, origin):
     result["live_providers"] = LIVE
     if LIVE:
         rounds = DURATION // PERIOD
-        assert result["models"] == {"codex": 36 * rounds, "claude": 4 * rounds}
+        assert result["models"] == (
+            {"codex": 10 * rounds, "claude": 2 * rounds, "openrouter": 8 * rounds}
+            if LANES == 20
+            else {"codex": 21 * rounds, "claude": 3 * rounds, "openrouter": 16 * rounds}
+            if ACCEPT
+            else {"codex": 36 * rounds, "claude": 4 * rounds}
+        )
     if LIVE and (not PILOT or CHECKPOINT):
         window = result["phase"]["raw_window"]["window"]
         for provider in ("openai_codex", "claude_pool"):

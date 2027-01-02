@@ -73,3 +73,49 @@ Use `--counts` separately for per-visit shlex constructions, non-EOF tokens, cac
 With the same environment, run `PYTHONPATH=/checkout/to/test bash tests/gateway/load40/leftovers.sh --footprint` (optionally add `--smoke`). This isolates one shared chat on its bound computer. The full fixture models 4,760 lanes, 374,826 top-level ledger records and 388,832 packed descendants. Of 171,641 live entries only 7,357 are visible to lane totals, including 2,505 directories. Worktree names, contents and owner distribution are synthetic. No production paths or file contents are used.
 
 Each row reports worker thread CPU in milliseconds for `refresh` (excluding creation of synthetic device replies), separate lane summary CPU, and actual scripted path and batch counts. The cases are cold start, identical newly allocated ledger, nested append, lane finish, second-batch failure after adding 300 files, and retry. The device stand-in returns stat and allocation data; this does not time filesystem traversal, transport or ledger hydration. The test checks the published root total on success and the prior snapshot identity on failure. Do not equate a single case with CPU per phase close: outstanding workers can contribute CPU before they close.
+
+## One-chat active acceptance (offline only)
+
+Use the plugin bundle and isolated venv described above. Pass the actual device
+source revision as the second argument and independently check the device files
+in the bundle: the bundle installer supersedes that argument. Use a fresh home
+for each run. This fixture intentionally consumes several GiB of RAM.
+
+```sh
+unset HERMES_HOME
+ulimit -n 8192
+export LOAD40_CPUS=17-24 LOAD40_BUNDLE=/path/to/export LOAD40_COMMUNITY=/path/to/community
+bash tests/gateway/load40/run.sh /path/to/agent /path/to/talaria/plugin/device /path/to/venv \
+  --plugins --live-providers --checkpoint --busy --big-parent --finished --picker \
+  --coalesce --child-history --tool-mix --inbound --acceptance >run.json
+python tests/gateway/load40/score.py run.json
+```
+
+`score.py` scores only full runs. Its `passes` is the acceptance result;
+the raw report's legacy `passes` is the minute gate. A nonzero `run.sh` exit
+is not a valid measurement. Use `--control-20` only for a sensitivity control:
+keep the viewer and probe schedules fixed, halve active children at unchanged
+per-lane cadence. The first 20 routes are 10 Codex, 8 OpenRouter, 2 Claude;
+the full 40 are 21, 16, 3 respectively. All model and catalog responses are
+synthetic in loopback. No native CLI or remote service is benchmarked.
+
+After all first requests, stagger response ends over seconds 3..27 of each
+30-second round. Measure 600 seconds after 120 seconds warmup. Count only live
+conversation invocations with distinct native threads, matched to durable running
+child identities of the one parent each second. The client verifies history,
+provider identity, tool results and file contents. The score counts confirmed
+terminal and inbound programmatic write batches in each 10-second bin; a batch
+may contain multiple writes. The tool denominator is individual direct tool
+calls, not model responses or nested calls. Nearest-rank p95 and the elapsed
+mean must both be at most 200 mCPU with 40 throughout. Compare external busy
+and system load, not just PID CPU, before inferring a product effect.
+
+The application process also handles a real dirty put and plugin ranking
+(`refresh=False`, no sweep) every 120 seconds and a nested append, footprint
+refresh and lane rebuild every 15 seconds using the scripted stat/du protocol.
+Those historical ledgers are separate from the active wave. The observation
+thread's cost is included, including synthesizing stat replies. Phase deltas
+use open-span publications at the measurement edges. Generation-2 pauses
+can overlap phases; the recorded scope is the collecting thread only, and
+`gc.get_count()` records collector counters, not heap cardinality. Warmup-only
+worker and phase traces diagnose a picker timeout without extending its deadline.

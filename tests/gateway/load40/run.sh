@@ -12,6 +12,7 @@ if [[ " $* " == *" --big-parent "* ]]; then
   work=3355443200
   tmp=134217728
 fi
+if [[ " $* " == *" --acceptance "* ]]; then work=4160749568; fi
 cpus=9-16
 if [[ " $* " == *" --picker "* ]]; then cpus=9-12; fi
 cpus=${LOAD40_CPUS:-$cpus}

@@ -8,7 +8,16 @@ class Routes(DelegationProvider):
 
     def route_task(self, task, config):
         if os.environ.get("LOAD40_LIVE_PROVIDERS"):
-            if task["index"] % 10 == 5:
+            lane = task["index"]
+            mixed = os.environ.get("LOAD40_ACCEPTANCE")
+            if mixed and lane % 5 in (1, 3):
+                return dict(
+                    provider="openrouter",
+                    base_url="https://openrouter.ai/api/v1",
+                    api_mode="chat_completions",
+                    model="deepseek/deepseek-v3.2",
+                )
+            if lane % 10 == 5 and (not mixed or lane < 30):
                 return dict(provider="claude-pool", model="claude-sonnet-4-6")
             return dict(
                 provider="openai-codex",
@@ -42,5 +51,24 @@ def register(ctx):
         def seed_workspace(run):
             original(run)
             seed(run)
+            if os.environ.get("LOAD40_ACCEPTANCE"):
+                import threading
+                from functools import wraps
+                from pathlib import Path
+
+                child = run.child
+                converse = child.run_conversation
+
+                @wraps(converse)
+                def physical(*args, **kwargs):
+                    tid = threading.get_native_id()
+                    path = Path(f"/work/live-{run.task_index}")
+                    path.write_text(f"{tid} {child.session_id} {child.provider}")
+                    try:
+                        return converse(*args, **kwargs)
+                    finally:
+                        path.unlink()
+
+                child.run_conversation = physical
 
         _ChildRun.seed_workspace = seed_workspace

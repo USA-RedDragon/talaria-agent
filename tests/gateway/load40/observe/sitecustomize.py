@@ -4,6 +4,7 @@ if os.environ.pop("LOAD40_OBSERVE", None):
     import asyncio
     import gc
     import threading
+    import sys
     import time
 
     if os.environ.get("LOAD40_LIVE_PROVIDERS"):
@@ -14,7 +15,10 @@ if os.environ.pop("LOAD40_OBSERVE", None):
         resolve = socket.getaddrinfo
 
         def loopback(host, port, *args, **kwargs):
-            if host in ("chatgpt.com", "api.anthropic.com") and port == 443:
+            if (
+                host in ("chatgpt.com", "api.anthropic.com", "openrouter.ai")
+                and port == 443
+            ):
                 host, port = "127.0.0.1", 9443
             return resolve(host, port, *args, **kwargs)
 
@@ -29,6 +33,16 @@ if os.environ.pop("LOAD40_OBSERVE", None):
         if info["generation"] == 2:
             if phase == "start":
                 started = clock()
+                if os.environ.get("LOAD40_ACCEPTANCE"):
+                    # Only the collecting thread. No heap walk or phase lock in GC.
+                    counts = gc.get_count()
+                    module = sys.modules.get("agent.phase_cpu")
+                    state = getattr(getattr(module, "_LOCAL", None), "state", None)
+                    span = getattr(state, "current", None)
+                    name = getattr(span, "name", "unscoped")
+                    trace.write(
+                        f"gcscope {started} {name}:{counts[0]},{counts[1]},{counts[2]}\n"
+                    )
             elif started is not None:
                 trace.write(f"gc {started} {clock()}\n")
 
@@ -65,6 +79,11 @@ if os.environ.pop("LOAD40_OBSERVE", None):
                 report_periodically.__kwdefaults__["interval_s"] = 15
             trace.write(f"loop {clock()} {os.getpid()}\n")
             beat(loop, clock())
+            if os.environ.get("LOAD40_ACCEPTANCE"):
+                sys.path.append("/fixture")
+                import acceptance
+
+                acceptance.launch()
             if os.path.isfile("/talaria"):
                 loop.call_later(18, plugins)
         return run(loop)
