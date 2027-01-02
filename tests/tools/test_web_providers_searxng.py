@@ -67,15 +67,32 @@ class TestSearXNGSearchProviderSearch:
         assert web[0]["description"] == "Desc A"
         assert web[0]["position"] == 1
 
+    def test_general_english_search_preserves_query(self, monkeypatch):
+        monkeypatch.setenv("SEARXNG_URL", "http://localhost:8080")
+        from plugins.web.searxng.provider import SearXNGWebSearchProvider
+
+        query = 'ath12k WCN7850 station TX stall "power save"'
+        with patch("httpx.get", return_value=self._make_mock_response(self._SAMPLE_RESPONSE)) as get:
+            SearXNGWebSearchProvider().search(query)
+        assert get.call_args.kwargs["params"] == {
+            "q": query, "format": "json", "pageno": 1, "categories": "general", "language": "en",
+        }
+
+    def test_empty_snippets_do_not_consume_result_slots(self, monkeypatch):
+        empty = [{"title": "Empty", "url": "https://example.org", "content": text, "score": 2}
+                 for text in (None, "", "  ")]
+        result = self._search(monkeypatch, {"results": empty + self._SAMPLE_RESPONSE["results"]}, limit=2)
+        assert [(r["title"], r["position"]) for r in result["data"]["web"]] == [("Result A", 1), ("Result B", 2)]
+
     def test_results_sorted_by_score_descending(self, monkeypatch):
         """Results should be sorted by score before limit is applied."""
         monkeypatch.setenv("SEARXNG_URL", "http://localhost:8080")
         from plugins.web.searxng.provider import SearXNGWebSearchProvider
         unordered = {
             "results": [
-                {"title": "Low",  "url": "https://low.example.com",  "content": "", "score": 0.1},
-                {"title": "High", "url": "https://high.example.com", "content": "", "score": 0.99},
-                {"title": "Mid",  "url": "https://mid.example.com",  "content": "", "score": 0.5},
+                {"title": "Low",  "url": "https://low.example.com",  "content": "snippet", "score": 0.1},
+                {"title": "High", "url": "https://high.example.com", "content": "snippet", "score": 0.99},
+                {"title": "Mid",  "url": "https://mid.example.com",  "content": "snippet", "score": 0.5},
             ]
         }
         mock_resp = self._make_mock_response(unordered)
@@ -118,7 +135,7 @@ class TestSearXNGSearchProviderSearch:
         assert "google cse (Suspended: too many requests)" in result["note"]
 
     def test_full_results_with_failed_engines_have_no_note(self, monkeypatch):
-        rows = [{"title": f"R{i}", "url": f"https://{i}.example.com", "content": "", "score": 1} for i in range(5)]
+        rows = [{"title": f"R{i}", "url": f"https://{i}.example.com", "content": "snippet", "score": 1} for i in range(5)]
         result = self._search(monkeypatch, {"results": rows, "unresponsive_engines": [["brave", "CAPTCHA"]]})
         assert result["success"] is True
         assert "note" not in result

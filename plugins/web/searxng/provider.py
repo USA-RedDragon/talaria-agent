@@ -41,14 +41,16 @@ class SearXNGWebSearchProvider(BaseWebSearchProvider):
         if not base_url:
             return search_fail("SEARXNG_URL is not set")
         data, failure = http_get_json(
-            "SearXNG", f"{base_url}/search", params={"q": query, "format": "json", "pageno": 1},
+            "SearXNG", f"{base_url}/search",
+            params={"q": query, "format": "json", "pageno": 1, "language": "en", "categories": "general"},
             headers={"Accept": "application/json"}, timeout=15, logger=logger, reach_target=f"SearXNG at {base_url}",
         )
         if failure is not None:
             return failure
         raw_results = data.get("results", [])
         # SearXNG may return a score field; sort descending and cap to limit.
-        sorted_results = sorted(raw_results, key=lambda r: float(r.get("score", 0)), reverse=True)[:limit]
+        with_content = (r for r in raw_results if isinstance(r.get("content"), str) and r["content"].strip())
+        sorted_results = sorted(with_content, key=lambda r: float(r.get("score", 0)), reverse=True)[:limit]
         web_results = titled_rows(sorted_results, "content")
         logger.info("SearXNG search '%s': %d results (from %d raw, limit %d)", query, len(web_results), len(raw_results), limit)
         failed = _unresponsive_engines(data)
