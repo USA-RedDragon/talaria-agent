@@ -98,6 +98,10 @@ class SQLiteSessionBindingRepository:
         with refused():
             return _local.binding_record(_local.local_receipt(self._store.holder(), session_id))
 
+    def listing_receipts(self, ids) -> Mapping[SessionId, SessionBinding]:
+        with refused():
+            return _local.listing_receipts(self._store.holder(), ids)
+
     def local_session_ids(self) -> list[SessionId]:
         with refused():
             return [SessionId(sid) for sid in _local.local_session_ids(self._store.holder())]

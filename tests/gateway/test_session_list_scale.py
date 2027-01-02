@@ -269,3 +269,22 @@ def test_a_judged_row_is_judged_again_once_it_goes_live(busy, monkeypatch):
     with contextlib.suppress(Exception):
         session_listing.stored_picker_sessions(authority, peer, limit=200)
     assert ids[5] in judged
+
+
+def test_cold_closed_picker_batches_owner_and_reply_reads(busy, monkeypatch):
+    from gateway import session_listing
+    from tests.fixtures.storage_seed import seed_messages
+    authority, peer, ids = busy
+    replies = {sid: sid[:18] for sid in ids[::9]}
+    for sid, reply in replies.items():
+        seed_messages(authority.persistence, sid, {'role': 'assistant', 'content': 'older'},
+                       {'role': 'assistant', 'content': reply})
+    with _statements(monkeypatch) as statements:
+        page = session_listing.stored_picker_sessions(authority, peer, limit=20000, picker=True)
+    assert {row['id'] for row in page['sessions']} == set(ids)
+    assert len(statements) < 40, len(statements)
+    assert all(row['last_reply'] == replies.get(row['id']) for row in page['sessions'])
+    monkeypatch.setattr(session_listing._ListingReceipts, 'get', lambda self, sid: None)
+    monkeypatch.setattr(session_listing, '_verdict_memo', lambda _: session_listing._Verdicts())
+    direct = session_listing.stored_picker_sessions(authority, peer, limit=20000, picker=True, uncached=True)
+    assert json.dumps(page) == json.dumps(direct)

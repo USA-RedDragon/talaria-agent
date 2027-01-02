@@ -400,7 +400,7 @@ def _stored_candidates(authority, actor, store, offset, include_hidden, workspac
         if memo is not None and rows:
             marks = store.bindings.listing_marks([entry.session.chat_id for entry in rows if entry.session.chat_id],
                                                  [entry.session.session_id for entry in rows])
-            judge = (marks, memo, check, rule)
+            judge = (marks, memo, check, rule, _ListingReceipts(store, marks, check, rows))
             note_stage('marks', time.perf_counter() - listed)
         legacy_ids = [entry.session.session_id for entry in rows if not entry.session.chat_id]
         readable = store.bindings.readable_history(legacy_ids, profile_id=actor.profile_id, subject=actor.subject,
@@ -443,7 +443,7 @@ def _live_facts(authority, store, owners):
 def _offered(authority, actor, store, row, entry, own_profile, rule, seen, judge=None, platforms=None, *, live_facts, readable=None):
     """``(picker row, (first row, current segment, listed row))`` when the picker offers *row*, else None.
     *entry* is the row's listing entry; None for a row looked up by id, whose picker fields are then read.
-    *judge*: the batch's ``(listing marks, verdict memo, read check, owner rule)``, for ``_judged_closed``.
+    *judge*: the batch's ``(listing marks, verdict memo, read check, owner rule, receipts)``, for ``_judged_closed``.
     *platforms*: the listing's ``{label: messaging label?}`` memo."""
     from gateway.session_local_migration import legacy_row
     local = row.source in _LOCAL_SOURCES or client_history_row(legacy_row(row), rule)
@@ -891,6 +891,30 @@ def _import_carried(memo, profile_id) -> int:
     return count
 
 
+class _ListingReceipts:
+    """Fetch only the next slice of unmounted owners, and only on a cold verdict."""
+
+    def __init__(self, store, marks, check, rows):
+        self.load = getattr(store.bindings, 'listing_receipts', None) if check.pinned else None
+        self.rows, self.marks, self.check = rows, marks, check
+        self.positions = None
+        self.current = {}
+        self.end = 0
+
+    def get(self, sid):
+        if self.load is None or sid not in self.marks.receipts or not self.check():
+            return None
+        if self.positions is None:
+            self.ids = [item.session.session_id for item in self.rows if item.session.session_id in self.marks.receipts
+                        and item.session.session_id not in self.marks.stepped and item.session.session_id not in self.marks.trashed]
+            self.positions = {key: i for i, key in enumerate(self.ids)}
+        start = self.positions[sid]
+        if start >= self.end:
+            self.end = start + 128
+            self.current = self.load(self.ids[start:self.end])
+        return self.current.get(sid)
+
+
 def _judged_closed(authority, actor, store, row, judge, live_facts):
     """Whether ``_stored_closed`` offers *row*'s chat, or ``_SLOW`` when the batch's reads cannot say.
 
@@ -898,7 +922,7 @@ def _judged_closed(authority, actor, store, row, judge, live_facts):
     the verdict reads only its receipt and legacy binding, this row's route columns and its pending admissions,
     which the batch read at once (``bindings.listing_marks``). A verdict is kept under all of them and the asker,
     once ``_stored_closed`` judged it in the page's read generation; any change to one is a new key."""
-    marks, memo, check, rule = judge
+    marks, memo, check, rule, receipts = judge
     sid = row.session_id
     if row.chat_id != sid or sid in marks.stepped or sid in marks.trashed:
         return _SLOW
@@ -921,11 +945,15 @@ def _judged_closed(authority, actor, store, row, judge, live_facts):
            _route_scope(authority) if route_scope is None else route_scope)
     verdict = memo.get(key)
     if verdict is None:
-        verdict = _stored_closed(authority, actor, sid) if sid in marks.receipts else False
+        binding = receipts.get(sid)
+        if binding is not None:
+            verdict = _stored_closed(authority, actor, sid, (binding, row), sid in marks.pending)
+        else:
+            verdict = _stored_closed(authority, actor, sid) if sid in marks.receipts else False
         if verdict is None:
             store.page_safe = False
             return False
-        if _judged_by_its_marks(store, sid, sid in marks.receipts) and check():
+        if (binding is not None or _judged_by_its_marks(store, sid, sid in marks.receipts)) and check():
             memo.put(key, verdict)
         else:
             store.page_safe = False
@@ -971,7 +999,7 @@ def _closed_local_session(authority, actor, row, tip, live_facts):
             'message_count': row.message_count, 'model': tip.model, 'running': False}
 
 
-def _stored_closed(authority, actor, owner):
+def _stored_closed(authority, actor, owner, listed=None, pending=False):
     """Boot leaves an ended session unrestored and a listing never restores one (a worker thread): judge
     its stored receipt as ``authorize`` and ``closed_and_unviewed`` would after a restore. No viewer.
     A row that is open but not in memory is offered too: a chat reopened by a later touch and then
@@ -985,6 +1013,9 @@ def _stored_closed(authority, actor, owner):
         return False
     store = authority_persistence(authority)
     try:
+        if listed is not None:
+            receipt, entry = restorable_receipt(authority, owner, listed)
+            return (same_owner(receipt['principal_id'], actor.subject) or 'session:operator' in actor.capabilities) and not pending
         receipt, entry = restorable_receipt(authority, owner)
         row = store.sessions.get(entry.session_id, compact=True)
     except (KeyError, TypeError, ValueError, AttributeError):

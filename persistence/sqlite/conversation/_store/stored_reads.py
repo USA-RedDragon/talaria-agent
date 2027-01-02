@@ -90,9 +90,12 @@ _CURSOR_CARRIER_SQL = (
 # The segment's newest replies, newest first, on the (session_id, id) index: an assistant row with text,
 # live or archived by an in-place compaction, never a failed turn's notice or hidden scaffolding.
 _LAST_REPLIES_SQL = (
-    "SELECT content, _compressed_summary FROM messages INDEXED BY idx_messages_session_id WHERE session_id = ? AND role = 'assistant'"
+    "SELECT wanted.key, m.content, m._compressed_summary FROM json_each(?) AS wanted "
+    "CROSS JOIN json_each((SELECT json_group_array(id) FROM ("
+    "SELECT id FROM messages INDEXED BY idx_messages_session_id WHERE session_id = wanted.value AND role = 'assistant'"
     " AND (active = 1 OR compacted = 1) AND content IS NOT NULL AND content <> ''"
-    " AND COALESCE(display_kind, '') NOT IN ('hidden', 'failed_turn'){visible} ORDER BY id DESC LIMIT 8")
+    " AND COALESCE(display_kind, '') NOT IN ('hidden', 'failed_turn'){visible} ORDER BY id DESC LIMIT 8))) AS replies "
+    "CROSS JOIN messages AS m ON m.id = replies.value")
 
 
 def _ids(values: Iterable[str]) -> str:
@@ -527,16 +530,24 @@ def _picker_messages(conn, memo, revisions, unlisted):
 
 def _picker_last_replies(conn, memo, revisions, segment_ids):
     sql = _LAST_REPLIES_SQL.format(visible=DISPLAY_VISIBLE_SQL)
-    last = {}
+    last, missing = {}, []
     for segment in segment_ids:
-        key = None if revisions is None else ('reply', segment, revisions[segment])
-        found = None if key is None else memo.get(key)
+        found = None if revisions is None else memo.get(('reply', segment, revisions[segment]))
         if found is None:
-            found = (_last_reply([(_decode_content(content), bool(summary))
-                                  for content, summary in conn.execute(sql, (segment,))]),)
-            if key is not None:
-                memo.put(key, found)
-        last[segment] = found[0]
+            missing.append(segment)
+        else:
+            last[segment] = found[0]
+    if missing:
+        cursor = iter(conn.execute(sql, (json.dumps(missing),)))
+        row = next(cursor, None)
+        for i, segment in enumerate(missing):
+            candidates = []
+            while row is not None and row[0] == i:
+                candidates.append((_decode_content(row[1]), bool(row[2])))
+                row = next(cursor, None)
+            last[segment] = _last_reply(candidates)
+            if revisions is not None:
+                memo.put(('reply', segment, revisions[segment]), (last[segment],))
     return last
 
 

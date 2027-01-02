@@ -224,6 +224,28 @@ def listing_marks(holder, owner_ids, session_ids):
     return receipts, legacy, pending, trashed, stepped
 
 
+def listing_receipts(holder, ids):
+    """One-segment receipts for a pinned listing whose marks already exclude chain steps."""
+    from ..conversation._store.local import POLICY_PREFIX
+    from ..conversation._store.local_migration import LEGACY_PREFIX
+    with holder._read_ctx() as conn:
+        values = _meta_values(conn, [prefix + sid for sid in ids for prefix in (POLICY_PREFIX, LEGACY_PREFIX)])
+    result = {}
+    for sid in ids:
+        try:
+            binding = binding_record(json.loads(bytes(values[POLICY_PREFIX + sid])))
+            if binding.session_id != sid or binding.lineage != (sid,) or binding.entry.get("session_id") != sid:
+                continue
+            if binding.legacy_session_id is not None:
+                expected = {key: getattr(binding, key) for key in ('session_id', 'profile_id', 'principal_id', 'legacy_session_id')}
+                if binding.legacy_session_id != sid or json.loads(bytes(values[LEGACY_PREFIX + sid])) != expected:
+                    continue
+            result[sid] = binding
+        except (AuthorityRefusal, AttributeError, KeyError, TypeError, ValueError):
+            continue
+    return result
+
+
 def binding_record(receipt):
     """The stored receipt as a detached ``SessionBinding``; a receipt missing an identity field is
     ``storage_unavailable``."""

@@ -73,9 +73,10 @@ class _CatchUpPending(AuthorityRefusal):
     """The receipt's compression catch-up is committing in a worker; this restore is refused."""
 
 
-def _stored_receipt(authority, sid):
+def _stored_receipt(authority, sid, binding=None):
     """*sid*'s stored creation receipt as a dict (``legacy_session_id`` only on an adopted legacy row)."""
-    binding = authority_persistence(authority).bindings.receipt(sid)
+    if binding is None:
+        binding = authority_persistence(authority).bindings.receipt(sid)
     receipt = {'profile_id': binding.profile_id, 'principal_id': binding.principal_id, 'request_id': binding.request_id,
                'session_id': binding.session_id, 'route': binding.route, 'entry': binding.entry,
                'policy': binding.policy, 'lineage': list(binding.lineage)}
@@ -102,7 +103,7 @@ def _with_untracked_compression(authority, sid, receipt):
     return _stored_receipt(authority, sid)
 
 
-def _checked_entry(authority, receipt, source, route):
+def _checked_entry(authority, receipt, source, route, row=None):
     """*receipt*'s entry, once its route, origin and stored identity are this authority's."""
     if receipt['route'] != route:
         raise ValueError('route mismatch')
@@ -115,35 +116,41 @@ def _checked_entry(authority, receipt, source, route):
     if (entry.session_key != route
             or entry.origin.to_dict() != source.to_dict()):
         raise ValueError('entry mismatch')
-    row = authority_persistence(authority).sessions.get(entry.session_id, compact=True)
+    if row is None:
+        row = authority_persistence(authority).sessions.get(entry.session_id, compact=True)
     if row is None or (row.session_key, row.chat_id, row.user_id) != (route, source.chat_id, source.user_id):
         raise ValueError('stored identity mismatch')
     return entry
 
 
-def owned_receipt(authority, sid):
+def owned_receipt(authority, sid, *, binding=None, row=None):
     """*sid*'s stored receipt with its LOCAL source, route and entry, once all are this owner's.
 
     The receipt's ``profile_id`` is the home path that minted it, kept as stored: the session id
     hashes it (``local_session_id``; a legacy-adopted receipt is bound by its route alone), so a
     store that moved with its profile (another machine, a moved home) still owns its rows. Its
     owner is this store; the route namespace binds the profile."""
-    receipt = _stored_receipt(authority, sid)
+    receipt = _stored_receipt(authority, sid, binding)
     chat_id = (receipt['legacy_session_id'] if 'legacy_session_id' in receipt else
                local_session_id(receipt['profile_id'], receipt['principal_id'], receipt['request_id']))
     if receipt['session_id'] != sid or sid != chat_id:
         raise ValueError('identity mismatch')
     source = local_source(authority, chat_id, receipt['principal_id'])
     route = authority.runner.session_store._generate_session_key(source)
-    return receipt, source, route, _checked_entry(authority, receipt, source, route)
+    return receipt, source, route, _checked_entry(authority, receipt, source, route, row)
 
 
-def restorable_receipt(authority, sid):
+def restorable_receipt(authority, sid, listed=None):
     """*sid*'s receipt and entry once ``restore_local_session``'s checks on the stored receipt pass,
     judged read-only: ``owned_receipt`` plus the stored policy and lineage. A compression catch-up
     still to adopt is judged as the restore would commit it (``bindings.restorable``)."""
     from gateway.session_local_adoption import _binding
     from gateway.session_policy import restore_policy
+    if listed is not None:
+        binding, row = listed
+        receipt, source, route, entry = owned_receipt(authority, sid, binding=binding, row=row)
+        restore_policy(receipt['policy'])
+        return receipt, entry
     receipt, source, route, entry = owned_receipt(authority, sid)
     restore_policy(receipt['policy'])
     judged = authority_persistence(authority).bindings.restorable(_binding(receipt))
