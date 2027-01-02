@@ -2966,7 +2966,11 @@ class _StreamingCall(StreamingWaitMonitor):
         # #93650: as above — the streaming path carries the same bulk
         # messages/tools payload and pays the same client-side walk.
         stream_kwargs = bypass_chat_sdk_request_transform(stream_kwargs, request_client)
-        return claude_phase_cpu.send(self.agent.provider, request_client.chat.completions.create, **stream_kwargs)
+        stream = claude_phase_cpu.send(self.agent.provider, request_client.chat.completions.create, **stream_kwargs)
+        if self.agent.provider == "openrouter":
+            from agent.chat_stream_chunk import specialize_chat_stream
+            specialize_chat_stream(stream)
+        return stream
 
     def _chat_stream_created(self, raw_stream: Any) -> None:
         response = self._attempt_stream_response = getattr(raw_stream, "response", None)

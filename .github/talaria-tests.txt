@@ -6,6 +6,7 @@ tests/gateway/test_session_finished_paging.py
 tests/gateway/test_subagent_roster_revision.py
 tests/tools/test_skills_scan_memo.py
 tests/agent/test_codex_ttfb_watchdog.py
+tests/agent/test_chat_stream_chunk_cpu.py
 tests/tools/test_created_paths_load_cache.py
 tests/tools/test_created_paths_pseudo_fs.py
 tests/tools/test_disk_footprint.py
