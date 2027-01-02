@@ -268,7 +268,8 @@ async def serve_providers(server, env):
     # certificate inside this loopback-only namespace, never the host trust store.
     cert = "/work/fixture.crt"
     key = "/work/fixture.key"
-    subprocess.run(
+    await asyncio.to_thread(
+        subprocess.run,
         [
             "openssl",
             "req",
@@ -738,6 +739,7 @@ async def monitor(viewer, sid, epoch, index):
     counts = Counter()
     pages = Counter()
     cursor = None
+    depth = 0
     seq = 0
     for offset, method, n in schedule:
         if offset >= WARM + DURATION - 0.25:
@@ -758,12 +760,19 @@ async def monitor(viewer, sid, epoch, index):
         elif method == "session.events.since":
             params.update(last_sequence=seq, replay_epoch=epoch)
         elif method == "session.transcript":
-            params.update(order="oldest", limit=500)
+            params.update(order="latest", limit=500)
             if cursor is not None:
                 params.update(cursor=cursor)
         result = await rpc(viewer, method, **params)
         if method == "session.transcript":
-            cursor = result["next_cursor"]
+            depth += 1
+            cursor = (
+                result["next_cursor"]
+                if depth < 40 and result["rows"] and not result["reset"]
+                else None
+            )
+            if cursor is None:
+                depth = 0
             if offset >= WARM:
                 pages.update(
                     {k: len(v) for k, v in result.items() if isinstance(v, list)}
