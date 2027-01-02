@@ -81,8 +81,8 @@ def _refresh_prompts() -> bool:
 
 
 def session_toolsets(authority, policy):
-    """The toolsets a local session's next turn runs with the key on: the profile's current ones for a
-    session that froze them at creation without a pick of its own, else None (its own set stays).
+    """A local session's next-turn override, or None to keep its own selection. GUI chats follow
+    saved toolset switches by default; an explicit dashboard opt-out still freezes them.
 
     Sessions that follow their profile already re-read them; an explicit toolset pick, an editor's MCP
     set, safe mode and a launch that ignores the user's config keep their frozen set."""
@@ -99,7 +99,10 @@ def session_toolsets(authority, policy):
             return None
         live = profile_config(authority)
         if not enabled(live):
-            return None
+            from hermes_cli.tools_config import _platform_toolsets_explicitly_saved
+            if (policy.source != "gui" or "apply_to_live_chats" in (live.get("dashboard") or {})
+                    or not _platform_toolsets_explicitly_saved(live, "cli")):
+                return None
         return tuple(sorted(_resolve_toolsets({}, live, policy.source, policy.safe_mode, policy.coding_posture)))
     except Exception:
         logger.debug("Could not read the profile's toolsets for a local session", exc_info=True)

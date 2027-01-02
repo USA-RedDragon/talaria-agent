@@ -100,11 +100,14 @@ def _publish_tool_snapshot(
         if prefix_registered is not None:
             # Neither the registry (read after the build) nor the toolset selection moved since the last
             # snapshot: a name can only be new here because a check_fn flipped, and tools[] stays frozen
-            # for that (#101367). A registration or a widened selection appends as before.
+            # for that (#101367).
             recorded_selection = getattr(agent, "_tool_snapshot_selection", None)
-            frozen = built_generation == published_gen and selection == recorded_selection
-            held = _frozen_tool_names(prefix_registered) if frozen else frozenset()
-            new_defs, new_names = _merge_preserving_prefix(current_defs, new_defs, prefix_registered, held)
+            if recorded_selection is not None and selection != recorded_selection:
+                content_aware = True
+            else:
+                frozen = built_generation == published_gen and selection == recorded_selection
+                held = _frozen_tool_names(prefix_registered) if frozen else frozenset()
+                new_defs, new_names = _merge_preserving_prefix(current_defs, new_defs, prefix_registered, held)
         new_defs, new_names = _drop_session_tools(agent, new_defs, new_names)
         # Record the generation (the one read BEFORE the build: a registration that landed during it may
         # be missing from these definitions) and selection even when unchanged, so an in-flight older
@@ -144,7 +147,8 @@ def refresh_agent_mcp_tools(
     (``check_fn`` gates exposure, never invocation), a deregistered tool is dropped, new tools
     append at the tail, unless neither the registry generation nor the toolset selection moved since
     the last snapshot: then only a ``check_fn`` flip can bring a name in, and tools[] stays frozen for
-    it (bridge tools included). The caller owns the prompt-cache contract.
+    it (bridge tools included). A changed toolset selection takes fresh definitions, including
+    the deferred catalog even when no top-level name changed.
 
     With ``preserve_prefix`` off (explicit ``/reload-mcp``, and a rebuild before the
     first turn) a same-name schema change is published. The caller has already
@@ -214,6 +218,13 @@ def tool_pin_version() -> str:
     return identity.get("sha") or identity.get("version") or __version__
 
 
+def _pin_selection(agent):
+    selection = getattr(agent, "_tool_snapshot_selection", None)
+    if isinstance(selection, tuple):
+        return [sorted(names) if names is not None else None for names in selection]
+    return None
+
+
 def persist_agent_tool_names(agent) -> None:
     """Best-effort: write ``agent.tools`` to the session row (freeze pin) through the agent's storage
     interface, else through its store. The full definitions, keyed by the code that built them: another
@@ -226,6 +237,8 @@ def persist_agent_tool_names(agent) -> None:
         return
     try:
         pin = {"version": tool_pin_version(), "tools": _agent_tool_defs(agent)}
+        if (selection := _pin_selection(agent)) is not None:
+            pin["toolset_selection"] = selection
         if isinstance(backend := getattr(agent, "_delegation_backend", None), str) and backend:
             pin["delegation_backend"] = backend  # what its delegate_task was built from: the session routes on it
         if (store := agent_interface(agent)) is not None:
@@ -359,7 +372,8 @@ def restore_agent_tool_prefix(agent, saved) -> bool:
     A fresh AIAgent (gateway cache eviction, ``--resume`` in a new process, a surface hop) has no
     predecessor to preserve, so the pin stands in. Pinned by the SAME code, a tool still available
     here keeps its pinned BYTES, whatever this process derives for it (tool_search's per-surface
-    catalog, per-surface dynamic parameters, the ``-q`` footprint): tools[] heads every request.
+    catalog, per-surface dynamic parameters, the ``-q`` footprint) unless a toolset change requires
+    a new bridge catalog: tools[] heads every request.
     Pinned by other code (``hermes update``, a legacy name list) a tool's contract may have moved,
     so each takes its current definition. A pinned tool this process did not build is carried
     only while its toolset config allows it here; deregistered tools drop, new tools append. In the
@@ -375,9 +389,14 @@ def restore_agent_tool_prefix(agent, saved) -> bool:
     registered_names = {entry.name for entry in registry.get_all_entries()}
     carried = {_def_name(d) for d in pinned_defs if _def_name(d) not in fresh and _def_name(d) in registered_names}
     carried &= _config_permitted_names(agent) if carried else set()
+    from tools.tool_search_catalog import BRIDGE_TOOL_NAMES
     pinned_here, held = _pin_restore_held(agent, registered_names)
-    if pinned_here:  # same conversation: the synthesized bridge keeps its slot, as in _merge_preserving_prefix
-        from tools.tool_search_catalog import BRIDGE_TOOL_NAMES
+    previous = saved.get("toolset_selection") if isinstance(saved, dict) else None
+    selection_changed = previous is not None and previous != _pin_selection(agent)
+    if selection_changed:
+        pinned_defs = [d for d in pinned_defs if _def_name(d) not in BRIDGE_TOOL_NAMES]
+        held = frozenset()
+    elif pinned_here:
         carried |= {_def_name(d) for d in pinned_defs if _def_name(d) in BRIDGE_TOOL_NAMES}
     merged = [d for d in pinned_defs if _def_name(d) in fresh or _def_name(d) in carried]
     pinned_names = {_def_name(d) for d in merged}
@@ -397,7 +416,7 @@ def restore_agent_tool_prefix(agent, saved) -> bool:
         adopt_built_backend(agent, pinned, saved["delegation_backend"])
     from tools.delegate_tool import adopt_session_delegation_mode
     adopt_session_delegation_mode(agent)  # the restored delegate_task decides joined vs background from here on
-    if not same_code or merged != list(pinned):
+    if selection_changed or not same_code or merged != list(pinned):
         persist_agent_tool_names(agent)
     return changed
 

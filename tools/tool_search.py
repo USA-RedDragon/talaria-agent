@@ -561,6 +561,8 @@ def dispatch_tool_describe(args: dict[str, Any], *, current_tool_defs: list[dict
         result["hint"] = "Names in not_found are not currently available. Re-run tool_search to refresh."
     if errors:
         result["errors"] = errors
+        if len(errors) == len(names):
+            result["error"] = " ".join(errors.values())
     if hosted_failure:
         result["connectors"] = connectors_unavailable(hosted_failure, verb="described", names=undescribed)
     return json.dumps(result, ensure_ascii=False)

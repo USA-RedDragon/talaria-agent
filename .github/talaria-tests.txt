@@ -380,6 +380,7 @@ tests/gateway/test_config.py
 tests/gateway/test_cpu_sampler.py
 tests/gateway/test_cron_delivery_housekeeping.py
 tests/gateway/test_cron_wake.py
+tests/gateway/test_deferred_chat_tools.py
 tests/gateway/test_derived_session_after_delete.py
 tests/gateway/test_desktop_process_verbs.py
 tests/gateway/test_detached_conversation_lifecycle.py

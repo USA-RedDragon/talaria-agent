@@ -9,7 +9,7 @@ import re
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from tools.registry import tool_error
-from tools.tool_search_catalog import BRIDGE_TOOL_NAMES, _registry_entry
+from tools.tool_search_catalog import BRIDGE_TOOL_NAMES, _registry_entry, _registry_toolset
 
 logger = logging.getLogger("tools.tool_search")
 
@@ -218,8 +218,9 @@ def unavailable_in_session_reason(name: str) -> str:
     Deferral is a property of the tool, availability one of the session: a deferred tool the
     session does not carry (``defer: [delegate_task]`` in a worker) is no more findable through
     ``tool_search`` than a stripped core tool is callable directly."""
+    toolset = _registry_toolset(name) or name
     return (f"'{name}' is not available in this execution context. "
-            "Don't retry it — state the assumption and proceed with the work.")
+            f"The '{toolset}' toolset is off or its requirements aren't met in this chat.")
 
 
 def session_unavailable_error(name: str, session_tool_names: Optional[Iterable[str]]) -> Optional[str]:

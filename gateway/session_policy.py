@@ -80,7 +80,7 @@ SELECTION_KEYS = ('default', 'provider', 'base_url', 'api_mode', 'selection_prof
                   'api_key_env')
 BYPASS_FIELDS = ('safe_mode', 'ignore_user_config')
 _ACTIVE_POLICY: ContextVar = ContextVar('local_session_policy', default=None)
-_TURN_PROFILE: ContextVar = ContextVar('follow_profile_read', default=None)  # (policy, live) for a turn
+_TURN_PROFILE: ContextVar = ContextVar('follow_profile_read', default=None)
 # Creation label -> agent surface. ``tool`` (third-party integrations, ``hermes chat --source tool``) and
 # ``oneshot`` (finite ``chat -q`` / ``-z`` runs) run as the CLI but keep their own stored label, so human
 # pickers hide them (INTERNAL_LISTING_SOURCES).
@@ -1196,7 +1196,11 @@ def policy_turn_toolsets(authority, policy, config, session_id):
     from agent.onboarding_session import onboarding_chat_toolsets
     from gateway.session_persistence import authority_persistence
     from hermes_cli.dashboard_live import session_toolsets
-    toolsets = session_toolsets(authority, policy)
+    held = _TURN_PROFILE.get()
+    if held is not None and held[0] is policy and len(held) == 3:
+        toolsets = held[2]
+    else:
+        toolsets = session_toolsets(authority, policy)
     if toolsets is None:
         toolsets = policy.current_toolsets(config)
     store = authority_persistence(authority) if authority is not None else None
@@ -1304,11 +1308,13 @@ def policy_scope(policy, *, authority=None, home=None):
             if path[0] is None:
                 terminal[path[1]] = value
     # A following session's turn reads its profile once; every resolution in the turn uses that read.
-    profile_token = _TURN_PROFILE.set((policy, live))
-    active = policy
+    from dataclasses import replace
+    from hermes_cli.dashboard_live import session_toolsets
+    toolsets = session_toolsets(authority, policy)
+    profile_token = _TURN_PROFILE.set((policy, live, toolsets))
     if policy.follows_profile:
-        from dataclasses import replace
-        active = replace(policy, toolsets=policy.current_toolsets(policy.config(authority, secrets=False)))
+        toolsets = policy.current_toolsets(policy.config(authority, secrets=False))
+    active = replace(policy, toolsets=toolsets) if toolsets is not None else policy
     cwd_token = set_session_cwd(policy.cwd)
     owner = home if home is not None else getattr(authority, 'profile_id', None)
     terminal_token = bind_terminal_policy(terminal, profile_home=owner)
