@@ -765,12 +765,9 @@ async def monitor(viewer, sid, epoch, index):
                 params.update(cursor=cursor)
         result = await rpc(viewer, method, **params)
         if method == "session.transcript":
+            assert cursor is None or not result["reset"]
             depth += 1
-            cursor = (
-                result["next_cursor"]
-                if depth < 40 and result["rows"] and not result["reset"]
-                else None
-            )
+            cursor = result["next_cursor"] if depth < 40 and result["rows"] else None
             if cursor is None:
                 depth = 0
             if offset >= WARM:
