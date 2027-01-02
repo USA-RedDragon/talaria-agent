@@ -952,8 +952,8 @@ def _live_closed(authority, actor, owner, live, live_facts):
         rows, pending = _live_facts(authority, authority_persistence(authority), [owner])
     if owner not in rows or not _readable(authority, actor, owner) or authority.sessions.get(owner) is not live:
         return False
-    state = _execution_state(_masked_pending(live, pending.get(owner, [])))
-    return closed_idle_unviewed(live, state, rows[owner]['target_ended_at'])
+    state = _execution_state(_masked_pending(live, pending.get(owner, ())))
+    return closed_idle_unviewed(live, state, rows[owner].target_ended_at)
 
 
 def _closed_local_session(authority, actor, row, tip, live_facts):

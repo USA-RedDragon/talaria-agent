@@ -390,6 +390,50 @@ def _roster_session(fields: Optional[Mapping[str, Any]]) -> Optional[RosterSessi
     return RosterSession(**{**fields, "id": SessionId(fields["id"]), "resolved_id": SessionId(fields["resolved_id"])})
 
 
+def _project_picker(roots, segments, replies):
+    return PickerFacts(
+        roots={SessionId(sid): PickerRoot(cwd=row["cwd"], git_repo_root=row["git_repo_root"]) for sid, row in roots.items()},
+        segments={SessionId(sid): PickerSegment(preview=_shape_preview(row["_preview_raw"]), git_branch=row["git_branch"],
+                                                pinned=bool(row["pinned"]), last_active=row["last_active"])
+                  for sid, row in segments.items()},
+        last_replies={SessionId(sid): reply for sid, reply in replies.items()})
+
+
+def _picker_page(holder, root_ids, segment_ids):
+    """Reuse immutable picker projections while their columns and message versions match."""
+    memo = stored_reads._message_reads(holder)
+    roots_wanted, tips = set(root_ids), set(segment_ids)
+    requested = roots_wanted | tips
+    with holder._read_ctx() as conn:
+        state = stored_reads._picker_state(conn, requested)
+        if state is None:
+            return _project_picker(*stored_reads._picker_session_facts_read(conn, memo, root_ids, segment_ids, tips))
+        held, reuse = state
+        if not reuse:
+            return _project_picker(*stored_reads._picker_selected(conn, memo, held, False, root_ids, segment_ids, tips))
+        roots, segments, replies, stale = {}, {}, {}, set()
+        for sid in requested:
+            cached = memo.get(('picker', sid))
+            if cached is None or cached[0] != held.get(sid) or (sid in tips and cached[2] is None):
+                stale.add(sid)
+                continue
+            if sid in roots_wanted:
+                roots[sid] = cached[1]
+            if sid in tips:
+                segments[sid], replies[sid] = cached[2], cached[3]
+        if stale:
+            changed = stale & tips
+            fresh = _project_picker(*stored_reads._picker_selected(conn, memo, held, True, stale, changed, changed))
+            segments.update(fresh.segments)
+            replies.update(fresh.last_replies)
+            for sid, root in fresh.roots.items():
+                if sid in roots_wanted:
+                    roots[sid] = root
+                if sum(len(v) for v in held[sid] if isinstance(v, str)) <= 4096:
+                    memo.put(('picker', sid), (held[sid], root, segments.get(sid), replies.get(sid)))
+        return PickerFacts(roots=roots, segments=segments, last_replies=replies)
+
+
 class SQLiteSessionRepository:
     """Session rows of the bound profile's ``state.db``."""
 
@@ -950,13 +994,10 @@ class SQLiteSessionRepository:
                              reply_ids: Sequence[SessionId]) -> PickerFacts:
         holder = self._store.holder()
         with refusals(holder):
+            if segment_ids == reply_ids and segment_ids:
+                return _picker_page(holder, root_ids, segment_ids)
             roots, segments, replies = stored_reads.picker_session_facts(holder, root_ids, segment_ids, reply_ids)
-        return PickerFacts(
-            roots={SessionId(sid): PickerRoot(cwd=row["cwd"], git_repo_root=row["git_repo_root"]) for sid, row in roots.items()},
-            segments={SessionId(sid): PickerSegment(preview=_shape_preview(row["_preview_raw"]), git_branch=row["git_branch"],
-                                                    pinned=bool(row["pinned"]), last_active=row["last_active"])
-                      for sid, row in segments.items()},
-            last_replies={SessionId(sid): reply for sid, reply in replies.items()})
+        return _project_picker(roots, segments, replies)
 
     def stored_picker_revision(self, query: SessionQuery, *, omitted: Sequence[SessionId] = (),
                                boundary: Optional[float] = None) -> Optional[Hashable]:

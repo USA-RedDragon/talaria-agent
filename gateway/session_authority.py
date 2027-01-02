@@ -90,6 +90,7 @@ class LiveSession:
     # every idle mount and reconnect, and a rebuild walks the whole stored transcript (#140667).
     context_breakdown: tuple | None = None
     info_generation: object = None
+    listing_ref: SessionRef | None = field(default=None, init=False, compare=False, repr=False)
     # A viewer attached while a guarded deferred pick awaits consent: the next boundary asks again.
     reask_pick: bool = False
     # (principal, effort) of a ``/reasoning`` command that arrived while a turn ran: applied in memory at

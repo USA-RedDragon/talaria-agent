@@ -52,12 +52,12 @@ WITH requested AS MATERIALIZED (SELECT value FROM json_each(?)),
 SELECT schema_version,
        (SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name IN (?, ?)),
        CASE WHEN (SELECT count(*) = count(CASE WHEN typeof(target) != 'integer' THEN 1 END) AND
-                         total(64 + 6 * (length(CAST(id AS BLOB)) + COALESCE(length(CAST(target AS BLOB)), 0)))
+                         total(64 + length(CAST(json_quote(id) AS BLOB)) + length(CAST(json_quote(target) AS BLOB)))
                          <= {_MAX_PROBE_SIZE} FROM visible)
             THEN (SELECT json_group_array(json_array(id, revision, target, target_revision)) FROM visible) END,
        CASE WHEN (SELECT count(*) <= {_MAX_ROWS} AND count(*) = count(sid) AND count(*) = count(admission) AND
-                         total(64 + 6 * (length(CAST(sid AS BLOB)) + length(CAST(admission AS BLOB)) +
-                                         length(CAST(status AS BLOB)))) <= {_MAX_PROBE_SIZE} FROM pending)
+                         total(64 + length(CAST(json_quote(sid) AS BLOB)) + length(CAST(json_quote(admission) AS BLOB)) +
+                               length(CAST(json_quote(status) AS BLOB))) <= {_MAX_PROBE_SIZE} FROM pending)
             THEN (SELECT json_group_array(json_array(sid, admission, seq, status)) FROM pending) END
 FROM pragma_schema_version
 """
@@ -159,6 +159,8 @@ def live_listing_facts(holder, session_ids):
     def read(conn):
         stamp = _probe(conn, packed_ids) if cacheable else None
         if stamp is None:
+            from gateway.rpc_latency import note_count
+            note_count('live_fallback_rows', len(ids))
             pending = conn.execute(_PENDING_SQL, (packed_ids,)).fetchall()
             return _facts(_rows(conn, packed_ids), pending)
         batch = cache.batch(ids, stamp)

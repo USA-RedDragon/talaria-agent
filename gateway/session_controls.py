@@ -793,13 +793,9 @@ class AuthorityConnection:
                                   'message_count': row.message_count if row is not None else 0,
                                   'running': found.session_id in self.authority.sessions}],
                     'scope': 'stored'}
-        from persistence.conversation.sessions import INTERNAL_LISTING_SOURCES
-        from gateway.session_live_listing import live_entries, live_page
-        entries = [entry for entry in await live_entries(self.authority, self.actor)
-                   if entry.row.get('source') not in INTERNAL_LISTING_SOURCES and not entry.closed
-                   and (params.get('include_hidden') or not (entry.row.get('hidden') or entry.row.get('archived')))]
-        return {'sessions': await live_page(self.authority, entries, limit, workspace, picker, audience),
-                'scope': 'live'}
+        from gateway.session_live_listing import live_page
+        page = await live_page(self.authority, self.actor, limit, workspace, picker, audience, params.get('include_hidden'))
+        return {'sessions': page, 'scope': 'live'}
 
     async def resume(self, ref, params):
         from gateway.session_local_inventory import snapshot_info

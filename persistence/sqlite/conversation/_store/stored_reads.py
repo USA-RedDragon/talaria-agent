@@ -441,7 +441,6 @@ def picker_session_facts(holder: StoreHolder, root_ids: Iterable[str], unlisted_
     *unlisted*: ``{id: {id, git_branch, pinned, _preview_raw, last_active}}``. *last replies*: ``{segment: the
     last reply text or None}`` from each segment's newest assistant rows with text (at most 8). Each row's
     columns and revisions come from one statement; what it derives from messages is reused while they hold."""
-    from persistence.sqlite.conversation._store.session_list import picker_rows
     root_ids, unlisted_ids, segment_ids = list(root_ids), list(unlisted_ids), set(segment_ids)
     memo = _message_reads(holder)
     with holder._read_ctx() as conn:
@@ -449,24 +448,29 @@ def picker_session_facts(holder: StoreHolder, root_ids: Iterable[str], unlisted_
         if state is None:
             return _picker_session_facts_read(conn, memo, root_ids, unlisted_ids, segment_ids)
         held, reuse = state
-        roots = {sid: {"id": sid, "cwd": held[sid][4], "git_repo_root": held[sid][5]}
-                 for sid in sorted(set(root_ids)) if sid in held}
-        revisions = {sid: tuple(held[sid][:2]) if sid in held else (0, None)
-                     for sid in set(unlisted_ids) | segment_ids} if reuse else None
-        listed = [sid for sid in sorted(set(unlisted_ids)) if sid in held]
-        active = {sid: memo.get(('active', sid, tuple(held[sid][:4]))) if reuse else None for sid in listed}
-        stale = [sid for sid, found in active.items() if found is None]
-        if stale:
-            for row in picker_rows(conn, f"SELECT s.id, {_sql_session_last_active('s')} AS last_active FROM sessions s "
-                                         "WHERE s.id IN (SELECT value FROM json_each(?))",
-                                   (_ids(stale),), ("id", "last_active")):
-                active[row["id"]] = (row["last_active"],)
-                if reuse:
-                    memo.put(('active', row["id"], tuple(held[row["id"]][:4])), active[row["id"]])
-        unlisted = {sid: {"id": sid, "git_branch": held[sid][6], "pinned": held[sid][7],
-                          "last_active": active[sid][0]} for sid in listed if sid in active}
-        _picker_messages(conn, memo, revisions, unlisted)
-        return roots, unlisted, _picker_last_replies(conn, memo, revisions, segment_ids)
+        return _picker_selected(conn, memo, held, reuse, root_ids, unlisted_ids, segment_ids)
+
+
+def _picker_selected(conn, memo, held, reuse, root_ids, unlisted_ids, segment_ids):
+    from persistence.sqlite.conversation._store.session_list import picker_rows
+    roots = {sid: {"id": sid, "cwd": held[sid][4], "git_repo_root": held[sid][5]}
+             for sid in sorted(set(root_ids)) if sid in held}
+    revisions = {sid: tuple(held[sid][:2]) if sid in held else (0, None)
+                 for sid in set(unlisted_ids) | segment_ids} if reuse else None
+    listed = [sid for sid in sorted(set(unlisted_ids)) if sid in held]
+    active = {sid: memo.get(('active', sid, tuple(held[sid][:4]))) if reuse else None for sid in listed}
+    stale = [sid for sid, found in active.items() if found is None]
+    if stale:
+        for row in picker_rows(conn, f"SELECT s.id, {_sql_session_last_active('s')} AS last_active FROM sessions s "
+                                     "WHERE s.id IN (SELECT value FROM json_each(?))",
+                               (_ids(stale),), ("id", "last_active")):
+            active[row["id"]] = (row["last_active"],)
+            if reuse:
+                memo.put(('active', row["id"], tuple(held[row["id"]][:4])), active[row["id"]])
+    unlisted = {sid: {"id": sid, "git_branch": held[sid][6], "pinned": held[sid][7],
+                      "last_active": active[sid][0]} for sid in listed if sid in active}
+    _picker_messages(conn, memo, revisions, unlisted)
+    return roots, unlisted, _picker_last_replies(conn, memo, revisions, segment_ids)
 
 
 def _picker_session_facts_read(conn, memo, root_ids, unlisted_ids, segment_ids):

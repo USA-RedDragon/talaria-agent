@@ -37,17 +37,17 @@ async def active_list(connection, ref, params):
     from persistence.conversation.sessions import INTERNAL_LISTING_SOURCES
     current = str(params.get('current_session_id') or '')
     entries = [entry for entry in await live_entries(connection.authority, connection.actor)
-               if entry.row.get('source') not in INTERNAL_LISTING_SOURCES and not entry.closed]
+               if entry.row.source not in INTERNAL_LISTING_SOURCES and not entry.closed]
     statuses = await asyncio.to_thread(lambda: [_status(e.live, e.handle, e.pending) for e in entries])
     rows = []
     for entry, status in zip(entries, statuses):
         if connection.authority.retiring or connection.authority.sessions.get(entry.session_id) is not entry.live:
             continue
         row = entry.row
-        sid, started = entry.session_id, float(row.get('started_at') or 0)
+        sid, started = entry.session_id, float(row.started_at or 0)
         rows.append({'current': sid == current, 'id': sid, 'session_key': sid,
-                     'last_active': float(row.get('ended_at') or started), 'started_at': started,
-                     'message_count': int(row.get('message_count') or 0),
-                     'model': str(row.get('model') or ''), 'preview': '', 'title': row.get('title') or '',
-                     'source': row.get('source'), 'status': status})
+                     'last_active': float(row.ended_at or started), 'started_at': started,
+                     'message_count': int(row.message_count or 0),
+                     'model': str(row.model or ''), 'preview': '', 'title': row.title or '',
+                     'source': row.source, 'status': status})
     return {'sessions': rows}
